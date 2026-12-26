@@ -1,0 +1,225 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isOptionalStringList(data, key, maxSize) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxSize &&
+        (data[key].size() == 0 || data[key][0] is string)
+      );
+    }
+
+    function isValidSettings(data, userId) {
+      return data.ownerId == userId
+        && data.theme in ['any', 'cosmos', 'evolution', 'morality', 'miracles']
+        && data.uiLanguage in ['bilingual', 'en', 'ar']
+        && data.colorMode in ['light', 'dark']
+        && (!('autoTopicLock' in data) || data.autoTopicLock is bool)
+        && isOptionalNumber(data, 'topicWindowDays', 1, 30)
+        && isOptionalString(data, 'weeklyThemeSourceId', 128)
+        && isOptionalString(data, 'instagramUserId', 128)
+        && isOptionalStringList(data, 'publishTimes', 24)
+        && isOptionalStringList(data, 'bannedWords', 400)
+        && (!('neutralReplacements' in data) || data.neutralReplacements is map)
+        && isOptionalString(data, 'lastRunAt', 120)
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidClip(data, userId) {
+      return data.ownerId == userId
+        && isValidId(data.id)
+        && data.sourceId is string && data.sourceId.size() <= 128
+        && data.sourceTitle is string && data.sourceTitle.size() <= 240
+        && data.topic in ['cosmos', 'evolution', 'morality', 'miracles', 'other']
+        && isOptionalString(data, 'timeRange', 60)
+        && isOptionalNumber(data, 'startSec', 0, 86400)
+        && isOptionalNumber(data, 'endSec', 0, 86400)
+        && isOptionalNumber(data, 'durationSec', 0, 3600)
+        && data.hook is string && data.hook.size() <= 200
+        && data.caption is string && data.caption.size() <= 2200
+        && isOptionalString(data, 'transcriptSnippet', 6000)
+        && isOptionalString(data, 'scheduleSlot', 32)
+        && data.status in ['review', 'scheduled', 'published', 'rejected', 'blocked']
+        && isOptionalNumber(data, 'views', 0, 1000000000)
+        && isOptionalNumber(data, 'comments', 0, 1000000000)
+        && isOptionalNumber(data, 'likes', 0, 1000000000)
+        && isOptionalStringList(data, 'hashtags', 30)
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && isOptionalString(data, 'publishedAt', 64)
+        && isOptionalString(data, 'permalink', 1000)
+        && isOptionalString(data, 'campaignName', 200)
+        && isOptionalNumber(data, 'cpmUsd', 0, 10000)
+        && isOptionalString(data, 'submissionDeadlineAt', 64)
+        && (!('submissionStatus' in data) || data.submissionStatus in ['not_submitted', 'submitted', 'approved', 'paid', 'rejected'])
+        && isOptionalNumber(data, 'payoutAmountUsd', 0, 10000000)
+        && isOptionalString(data, 'customTopicId', 128)
+        && isOptionalString(data, 'customTopicLabel', 120)
+        && isOptionalString(data, 'customTopicTag', 80)
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidSource(data, userId) {
+      return data.ownerId == userId
+        && isValidId(data.id)
+        && data.title is string && data.title.size() <= 240
+        && data.url is string && data.url.size() <= 1000
+        && data.license is string && data.license.size() <= 300
+        && data.permission is bool
+        && data.status in ['new', 'used', 'review']
+        && (!('category' in data) || data.category in ['debate', 'campaign'])
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && (!('campaignRules' in data) || data.campaignRules is map)
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidCampaignTopic(data, userId) {
+      return data.ownerId == userId
+        && isValidId(data.id)
+        && data.label is string && data.label.size() <= 120
+        && data.labelAr is string && data.labelAr.size() <= 120
+        && data.tag is string && data.tag.size() <= 80
+        && isOptionalString(data, 'sourceId', 128)
+        && isOptionalString(data, 'campaignName', 200)
+        && isOptionalStringList(data, 'requiredHashtags', 20)
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    match /users/{userId}/workspace/{docId} {
+      allow get: if isOwner(userId) && docId == 'settings';
+      allow create: if isOwner(userId) && docId == 'settings'
+        && incoming().keys().hasAll(['ownerId', 'theme', 'uiLanguage', 'colorMode', 'updatedAt'])
+        && incoming().keys().hasOnly([
+          'ownerId', 'theme', 'autoTopicLock', 'topicWindowDays', 'weeklyThemeSourceId',
+          'uiLanguage', 'colorMode', 'instagramUserId', 'publishTimes',
+          'bannedWords', 'neutralReplacements', 'lastRunAt', 'updatedAt'
+        ])
+        && isValidSettings(incoming(), userId);
+      allow update: if isOwner(userId) && docId == 'settings'
+        && isValidSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'theme', 'autoTopicLock', 'topicWindowDays', 'weeklyThemeSourceId',
+          'uiLanguage', 'colorMode', 'instagramUserId', 'publishTimes',
+          'bannedWords', 'neutralReplacements', 'lastRunAt', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && docId == 'settings';
+    }
+
+    match /users/{userId}/clips/{clipId} {
+      allow get: if isOwner(userId) && isValidId(clipId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId) && isValidId(clipId)
+        && incoming().keys().hasAll([
+          'ownerId', 'id', 'sourceId', 'sourceTitle', 'topic',
+          'hook', 'caption', 'status', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'id', 'sourceId', 'sourceTitle', 'topic', 'timeRange',
+          'startSec', 'endSec', 'durationSec', 'hook', 'caption', 'transcriptSnippet',
+          'scheduleSlot', 'status', 'views', 'comments', 'likes', 'hashtags',
+          'createdAt', 'publishedAt', 'permalink', 'campaignName', 'cpmUsd',
+          'submissionDeadlineAt', 'submissionStatus', 'payoutAmountUsd',
+          'customTopicId', 'customTopicLabel', 'customTopicTag', 'updatedAt'
+        ])
+        && incoming().id == clipId
+        && isValidClip(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(clipId)
+        && isValidClip(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'sourceId', 'sourceTitle', 'topic', 'timeRange', 'startSec', 'endSec',
+          'durationSec', 'hook', 'caption', 'transcriptSnippet', 'scheduleSlot',
+          'status', 'views', 'comments', 'likes', 'hashtags', 'publishedAt',
+          'permalink', 'campaignName', 'cpmUsd', 'submissionDeadlineAt',
+          'submissionStatus', 'payoutAmountUsd', 'customTopicId',
+          'customTopicLabel', 'customTopicTag', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(clipId);
+    }
+
+    match /users/{userId}/sources/{sourceId} {
+      allow get: if isOwner(userId) && isValidId(sourceId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId) && isValidId(sourceId)
+        && incoming().keys().hasAll([
+          'ownerId', 'id', 'title', 'url', 'license', 'permission', 'status', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'id', 'title', 'url', 'license', 'permission',
+          'status', 'category', 'createdAt', 'campaignRules', 'updatedAt'
+        ])
+        && incoming().id == sourceId
+        && isValidSource(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(sourceId)
+        && isValidSource(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'url', 'license', 'permission', 'status', 'category', 'campaignRules', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(sourceId);
+    }
+
+    match /users/{userId}/campaignTopics/{topicId} {
+      allow get: if isOwner(userId) && isValidId(topicId);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId) && isValidId(topicId)
+        && incoming().keys().hasAll([
+          'ownerId', 'id', 'label', 'labelAr', 'tag', 'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'ownerId', 'id', 'label', 'labelAr', 'tag', 'sourceId',
+          'campaignName', 'requiredHashtags', 'createdAt', 'updatedAt'
+        ])
+        && incoming().id == topicId
+        && isValidCampaignTopic(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(topicId)
+        && isValidCampaignTopic(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'label', 'labelAr', 'tag', 'sourceId', 'campaignName', 'requiredHashtags', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(topicId);
+    }
+  }
+}

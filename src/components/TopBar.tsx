@@ -1,12 +1,15 @@
-import { Plus } from 'lucide-react';
+import { Cloud, CloudOff, Loader2, Plus } from 'lucide-react';
 import type { AppScreen } from '../types/clipflow';
 import type { CopyBundle } from '../utils/i18n';
 import { PWAInstallButton } from './PWAInstallButton';
+
+export type CloudSyncStatus = 'idle' | 'syncing' | 'synced' | 'offline';
 
 interface TopBarProps {
   activeScreen: AppScreen;
   copy: CopyBundle;
   isAr?: boolean;
+  syncStatus?: CloudSyncStatus;
   onNavigate: (screen: AppScreen) => void;
   onNewClip: () => void;
   onNotify?: (message: string, level?: 'info' | 'success' | 'error') => void;
@@ -16,6 +19,7 @@ export function TopBar({
   activeScreen,
   copy,
   isAr = false,
+  syncStatus = 'idle',
   onNavigate,
   onNewClip,
   onNotify,
@@ -29,14 +33,59 @@ export function TopBar({
 
   return (
     <header className="sticky top-0 z-30 border-b border-neutral-200/80 dark:border-neutral-800/80 bg-white/95 dark:bg-[#111214]/95 backdrop-blur">
-      <div className="max-w-[1280px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
-        <button
-          type="button"
-          onClick={() => onNavigate('dashboard')}
-          className="text-lg font-bold tracking-tight text-neutral-900 dark:text-neutral-50 whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          ClipFlow
-        </button>
+      <div className="max-w-[1280px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
+        <div className="flex items-center gap-2.5 min-w-0 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigate('dashboard')}
+            className="text-lg font-bold tracking-tight text-neutral-900 dark:text-neutral-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            ClipFlow
+          </button>
+
+          {syncStatus !== 'idle' && (
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              title={
+                syncStatus === 'synced'
+                  ? copy.syncSynced
+                  : syncStatus === 'syncing'
+                    ? copy.syncSyncing
+                    : copy.syncOffline
+              }
+              aria-label={
+                syncStatus === 'synced'
+                  ? copy.syncSynced
+                  : syncStatus === 'syncing'
+                    ? copy.syncSyncing
+                    : copy.syncOffline
+              }
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                syncStatus === 'synced'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                  : syncStatus === 'syncing'
+                    ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                    : 'bg-neutral-100 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-400'
+              }`}
+            >
+              {syncStatus === 'synced' ? (
+                <Cloud className="w-3 h-3 shrink-0" aria-hidden="true" />
+              ) : syncStatus === 'syncing' ? (
+                <Loader2 className="w-3 h-3 shrink-0 animate-spin" aria-hidden="true" />
+              ) : (
+                <CloudOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">
+                {syncStatus === 'synced'
+                  ? copy.syncSynced
+                  : syncStatus === 'syncing'
+                    ? copy.syncSyncing
+                    : copy.syncOffline}
+              </span>
+            </button>
+          )}
+        </div>
 
         <nav
           aria-label="Primary"
@@ -80,30 +129,6 @@ export function TopBar({
           </button>
         </div>
       </div>
-
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden border-t border-neutral-200/70 dark:border-neutral-800/70 px-3 py-1.5 flex items-center justify-between gap-1 overflow-x-auto"
-      >
-        {navItems.map((item) => {
-          const active = activeScreen === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onNavigate(item.id)}
-              aria-current={active ? 'page' : undefined}
-              className={`flex-1 min-h-[38px] px-2.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                active
-                  ? 'bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C] font-semibold'
-                  : 'text-neutral-600 dark:text-neutral-400'
-              }`}
-            >
-              {item.label}
-            </button>
-          );
-        })}
-      </nav>
     </header>
   );
 }

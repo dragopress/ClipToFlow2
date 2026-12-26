@@ -2,15 +2,24 @@ import { DEFAULT_CTA, TOPIC_META } from '../data/defaults';
 import type {
   ClipFlowSettings,
   ClipItem,
+  CustomTopic,
   PlannedTopicItem,
   ReelVideoScript,
   SourceItem,
   ThemePreference,
   TopicId,
   TopicPlanMode,
+  UiLanguage,
   WinningTopicResult,
 } from '../types/clipflow';
 import { computeWinningTopic } from './clipflow';
+import { draftOfflineHooks } from './offlineFallback';
+import { buildSourceCaptionExcerpt } from './slideshow';
+import {
+  classifySourceCategory,
+  findBestSourceForTheme,
+  resolveTopicFocusForSource,
+} from './sourceCategories';
 
 export const CORE_TOPICS: Array<Exclude<TopicId, 'other'>> = [
   'cosmos',
@@ -236,4 +245,115 @@ export function exportTopicPlanJson(
     items,
     generatedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Generates a balanced week of neutral Review clips in one tap,
+ * blending the winning topic with permitted Debate and Campaign sources
+ * and respecting the user's interface language (EN / Moroccan Darija AR / Bilingual).
+ */
+export function buildWeeklyAutoQueue(params: {
+  sources: SourceItem[];
+  campaignTopics?: CustomTopic[];
+  winningTheme: ThemePreference;
+  publishTimes: string[];
+  uiLanguage: UiLanguage;
+  count?: number;
+  mode?: TopicPlanMode;
+  existingClips?: ClipItem[];
+}): ClipItem[] {
+  const safeCount = Math.min(7, Math.max(3, Math.round(params.count ?? 5)));
+  const mode: TopicPlanMode = params.mode ?? 'double_down';
+  const campaignTopics = params.campaignTopics ?? [];
+  const permittedSources = params.sources.filter((s) => s.permission);
+  const debateSources = permittedSources.filter((s) => classifySourceCategory(s) === 'debate');
+  const campaignSources = permittedSources.filter((s) => classifySourceCategory(s) === 'campaign');
+  const slots = buildWeeklySlots(safeCount, params.publishTimes);
+  const distribution = computeTopicDistribution(params.winningTheme, safeCount, mode);
+  const nowBase = Date.now();
+  const existingHooks = new Set(
+    (params.existingClips ?? []).map((c) => c.hook.trim().toLowerCase())
+  );
+
+  return distribution.map((coreTopic, idx) => {
+    const preferCampaign =
+      campaignSources.length > 0 && (debateSources.length === 0 || idx % 2 === 1);
+    const pool = preferCampaign ? campaignSources : debateSources;
+    const source =
+      pool.length > 0
+        ? pool[idx % pool.length]
+        : findBestSourceForTheme(permittedSources, coreTopic, campaignTopics);
+
+    const slot = slots[idx];
+    const langMode: 'en' | 'ar' | 'both' =
+      params.uiLanguage === 'ar'
+        ? 'ar'
+        : params.uiLanguage === 'en'
+          ? 'en'
+          : idx % 2 === 0
+            ? 'en'
+            : 'ar';
+
+    const linked = resolveTopicFocusForSource(source, campaignTopics, coreTopic);
+    const excerpt = buildSourceCaptionExcerpt(source, campaignTopics, langMode, coreTopic);
+    const draft = draftOfflineHooks({
+      transcript: excerpt,
+      topic: linked.coreTopic,
+      language: langMode,
+    });
+
+    // Pick first hook not already in existingHooks to keep the weekly queue fresh
+    let hook = draft.hooks[idx % draft.hooks.length] ?? draft.hooks[0];
+    for (const candidate of draft.hooks) {
+      if (!existingHooks.has(candidate.trim().toLowerCase())) {
+        hook = candidate;
+        break;
+      }
+    }
+    existingHooks.add(hook.trim().toLowerCase());
+
+    const topicTag =
+      linked.customTopic?.tag?.trim() ||
+      TOPIC_META[linked.coreTopic]?.tag ||
+      TOPIC_META[coreTopic].tag;
+    const campaignTags = source?.campaignRules?.requiredHashtags ?? [];
+    const hashtags = Array.from(
+      new Set([topicTag, ...campaignTags, '#debate', '#respectfuldialogue'])
+    ).slice(0, 6);
+
+    const captionBase =
+      langMode === 'ar'
+        ? `${draft.caption} (${slot.dayLabel} ${slot.scheduleSlot})`
+        : draft.caption;
+
+    return {
+      id: `week-${nowBase}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      sourceId: source?.id ?? `auto-week-${coreTopic}`,
+      sourceTitle: source?.title ?? `Auto Queue · ${slot.dayLabel}`,
+      topic: linked.customTopic ? 'other' : linked.coreTopic,
+      timeRange: '00:00-00:34',
+      startSec: 0,
+      endSec: 34,
+      durationSec: 34,
+      hook: hook.trim().slice(0, 80),
+      caption: captionBase.trim(),
+      transcriptSnippet: excerpt.trim(),
+      scheduleSlot: slot.scheduleSlot,
+      status: 'review',
+      views: 0,
+      comments: 0,
+      likes: 0,
+      hashtags,
+      createdAt: new Date(nowBase + idx * 1000).toISOString(),
+      campaignName: source?.campaignRules?.title,
+      cpmUsd: source?.campaignRules?.cpmUsd,
+      customTopicId: linked.customTopic?.id,
+      customTopicLabel: linked.customTopic
+        ? langMode === 'ar'
+          ? linked.customTopic.labelAr || linked.customTopic.label
+          : linked.customTopic.label
+        : undefined,
+      customTopicTag: linked.customTopic?.tag,
+    };
+  });
 }

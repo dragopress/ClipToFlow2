@@ -1,0 +1,127 @@
+{
+  "entities": {
+    "WorkspaceSettings": {
+      "title": "WorkspaceSettings",
+      "description": "User workspace preferences, weekly theme link, neutrality guardrails, publish slots, and UI settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["any", "cosmos", "evolution", "morality", "miracles"]
+        },
+        "autoTopicLock": { "type": "boolean" },
+        "topicWindowDays": { "type": "number" },
+        "weeklyThemeSourceId": { "type": "string", "maxLength": 128 },
+        "uiLanguage": { "type": "string", "enum": ["bilingual", "en", "ar"] },
+        "colorMode": { "type": "string", "enum": ["light", "dark"] },
+        "instagramUserId": { "type": "string", "maxLength": 128 },
+        "publishTimes": { "type": "array" },
+        "bannedWords": { "type": "array" },
+        "neutralReplacements": { "type": "object" },
+        "lastRunAt": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "theme", "uiLanguage", "colorMode", "updatedAt"]
+    },
+    "Clip": {
+      "title": "Clip",
+      "description": "A debate or campaign short-form Reel clip with neutrality metadata, schedule slot, and optional publishing/payout fields.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "sourceTitle": { "type": "string", "maxLength": 240 },
+        "topic": { "type": "string", "enum": ["cosmos", "evolution", "morality", "miracles", "other"] },
+        "timeRange": { "type": "string", "maxLength": 60 },
+        "startSec": { "type": "number" },
+        "endSec": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "hook": { "type": "string", "maxLength": 200 },
+        "caption": { "type": "string", "maxLength": 2200 },
+        "transcriptSnippet": { "type": "string", "maxLength": 6000 },
+        "scheduleSlot": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["review", "scheduled", "published", "rejected", "blocked"] },
+        "views": { "type": "number" },
+        "comments": { "type": "number" },
+        "likes": { "type": "number" },
+        "hashtags": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "publishedAt": { "type": "string", "maxLength": 64 },
+        "permalink": { "type": "string", "maxLength": 1000 },
+        "campaignName": { "type": "string", "maxLength": 200 },
+        "cpmUsd": { "type": "number" },
+        "submissionDeadlineAt": { "type": "string", "maxLength": 64 },
+        "submissionStatus": { "type": "string", "enum": ["not_submitted", "submitted", "approved", "paid", "rejected"] },
+        "payoutAmountUsd": { "type": "number" },
+        "customTopicId": { "type": "string", "maxLength": 128 },
+        "customTopicLabel": { "type": "string", "maxLength": 120 },
+        "customTopicTag": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "sourceId", "sourceTitle", "topic", "hook", "caption", "status", "createdAt", "updatedAt"]
+    },
+    "Source": {
+      "title": "Source",
+      "description": "A permitted debate video or content-reward campaign source.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 240 },
+        "url": { "type": "string", "maxLength": 1000 },
+        "license": { "type": "string", "maxLength": 300 },
+        "permission": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["new", "used", "review"] },
+        "category": { "type": "string", "enum": ["debate", "campaign"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "campaignRules": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "title", "url", "license", "permission", "status", "createdAt", "updatedAt"]
+    },
+    "CampaignTopic": {
+      "title": "CampaignTopic",
+      "description": "A custom topic linked to a campaign or debate.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "label": { "type": "string", "maxLength": 120 },
+        "labelAr": { "type": "string", "maxLength": 120 },
+        "tag": { "type": "string", "maxLength": 80 },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "campaignName": { "type": "string", "maxLength": 200 },
+        "requiredHashtags": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "id", "label", "labelAr", "tag", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/workspace/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "Stores each signed-in user's private workspace settings document (`settings`)."
+    },
+    "/users/{userId}/clips/{clipId}": {
+      "schema": { "$ref": "#/entities/Clip" },
+      "description": "Stores each signed-in user's private clip items synced across desktop and Android."
+    },
+    "/users/{userId}/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/Source" },
+      "description": "Stores each signed-in user's permitted debate and campaign sources."
+    },
+    "/users/{userId}/campaignTopics/{topicId}": {
+      "schema": { "$ref": "#/entities/CampaignTopic" },
+      "description": "Stores each signed-in user's saved custom campaign topics."
+    }
+  }
+}

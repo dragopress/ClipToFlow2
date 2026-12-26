@@ -3,15 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { DashboardView } from './components/DashboardView';
 import { FindMomentsModal } from './components/FindMomentsModal';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { NewClipModal } from './components/NewClipModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PipelineView } from './components/PipelineView';
 import { SettingsView } from './components/SettingsView';
 import { SourcesView } from './components/SourcesView';
-import { TopBar } from './components/TopBar';
+import { TopBar, type CloudSyncStatus } from './components/TopBar';
 import { TopicAutomationModal } from './components/TopicAutomationModal';
 import { VideoGeneratorModal } from './components/VideoGeneratorModal';
 import { createInitialState } from './data/defaults';
@@ -35,12 +36,28 @@ import {
   deriveCampaignTopicsFromSource,
   mergeCampaignTopics,
 } from './utils/campaignTopics';
+import { initFirebaseAuth, type AuthUserSummary } from './utils/firebaseAuth';
+import {
+  deleteCampaignTopicFromCloud,
+  deleteClipFromCloud,
+  deleteSourceFromCloud,
+  fetchCloudWorkspaceSnapshot,
+  hasCloudWorkspace,
+  pushCampaignTopicToCloud,
+  pushClipToCloud,
+  pushSettingsToCloud,
+  pushSourceToCloud,
+  seedCloudWorkspaceOnce,
+  subscribeToUserWorkspace,
+  testConnection,
+} from './utils/firestoreSync';
 import { getCopy } from './utils/i18n';
 import { parseLaunchAction } from './utils/pwa';
 import { findBestSourceForTheme } from './utils/sourceCategories';
 import { clearState, loadState, saveState } from './utils/storage';
 import {
   buildScriptFromPlannedTopic,
+  buildWeeklyAutoQueue,
   computeWinningTopicForWindow,
 } from './utils/topicAutomation';
 
@@ -82,8 +99,169 @@ export default function App() {
   const [topicModalOpen, setTopicModalOpen] = useState(false);
   const [autoRunSignal, setAutoRunSignal] = useState(0);
   const [toast, setToast] = useState<{ text: string; level: 'info' | 'success' | 'error' } | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatus>('idle');
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const cloudReadyRef = useRef(false);
+  const skipCloudPushRef = useRef(false);
+  const lastPushedSettingsRef = useRef('');
+  const lastPushedClipsRef = useRef<Map<string, string>>(new Map());
+  const lastPushedSourcesRef = useRef<Map<string, string>>(new Map());
+  const lastPushedTopicsRef = useRef<Map<string, string>>(new Map());
 
   const copy = useMemo(() => getCopy(state.settings.uiLanguage), [state.settings.uiLanguage]);
+
+  function serializeCloudSettings(settings: ClipFlowSettings, lastRunAt: string | null): string {
+    return JSON.stringify({
+      theme: settings.theme,
+      autoTopicLock: settings.autoTopicLock,
+      topicWindowDays: settings.topicWindowDays,
+      weeklyThemeSourceId: settings.weeklyThemeSourceId ?? '',
+      uiLanguage: settings.uiLanguage,
+      colorMode: settings.colorMode,
+      instagramUserId: settings.instagramUserId,
+      publishTimes: settings.publishTimes,
+      bannedWords: settings.bannedWords,
+      neutralReplacements: settings.neutralReplacements,
+      lastRunAt: lastRunAt ?? '',
+    });
+  }
+
+  function snapshotSyncedRefs(s: ClipFlowState) {
+    lastPushedSettingsRef.current = serializeCloudSettings(s.settings, s.lastRunAt);
+    lastPushedClipsRef.current = new Map(s.clips.map((c) => [c.id, JSON.stringify(c)]));
+    lastPushedSourcesRef.current = new Map(s.sources.map((src) => [src.id, JSON.stringify(src)]));
+    lastPushedTopicsRef.current = new Map(
+      (s.campaignTopics ?? []).map((t) => [t.id, JSON.stringify(t)])
+    );
+  }
+
+  useEffect(() => {
+    void testConnection();
+    const unsub = initFirebaseAuth(
+      (user) => {
+        setAuthUser(user);
+        setAuthReady(true);
+      },
+      () => {
+        setAuthUser(null);
+        setAuthReady(true);
+        cloudReadyRef.current = false;
+        setSyncStatus('idle');
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !authUser?.uid) return;
+    const uid = authUser.uid;
+    let cancelled = false;
+    let unsubWorkspace: (() => void) | null = null;
+
+    async function bootstrapCloud() {
+      setSyncStatus('syncing');
+      try {
+        const exists = await hasCloudWorkspace(uid);
+        if (cancelled) return;
+        if (!exists) {
+          await seedCloudWorkspaceOnce(uid, stateRef.current);
+          if (cancelled) return;
+          snapshotSyncedRefs(stateRef.current);
+        } else {
+          const snap = await fetchCloudWorkspaceSnapshot(uid);
+          if (cancelled) return;
+          skipCloudPushRef.current = true;
+          setState((prev) => {
+            const mergedSettings: ClipFlowSettings = {
+              ...prev.settings,
+              ...(snap.settings ?? {}),
+              apiKeys: prev.settings.apiKeys,
+              mcp: prev.settings.mcp,
+              socialLinks: prev.settings.socialLinks,
+              aiLinks: prev.settings.aiLinks,
+            };
+            const nextState: ClipFlowState = {
+              ...prev,
+              settings: mergedSettings,
+              lastRunAt: snap.lastRunAt ?? prev.lastRunAt,
+              clips: snap.clips.length > 0 ? snap.clips.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)) : prev.clips,
+              sources: snap.sources.length > 0 ? snap.sources : prev.sources,
+              campaignTopics: snap.campaignTopics.length > 0 ? snap.campaignTopics : prev.campaignTopics,
+            };
+            snapshotSyncedRefs(nextState);
+            return nextState;
+          });
+        }
+        cloudReadyRef.current = true;
+        setSyncStatus('synced');
+
+        unsubWorkspace = subscribeToUserWorkspace(uid, {
+          onSettings: (remoteSettings, remoteLastRunAt) => {
+            if (cancelled) return;
+            skipCloudPushRef.current = true;
+            setState((prev) => {
+              const mergedSettings: ClipFlowSettings = {
+                ...prev.settings,
+                ...remoteSettings,
+                apiKeys: prev.settings.apiKeys,
+                mcp: prev.settings.mcp,
+                socialLinks: prev.settings.socialLinks,
+                aiLinks: prev.settings.aiLinks,
+              };
+              const nextLastRun = remoteLastRunAt ?? prev.lastRunAt;
+              lastPushedSettingsRef.current = serializeCloudSettings(mergedSettings, nextLastRun);
+              return { ...prev, settings: mergedSettings, lastRunAt: nextLastRun };
+            });
+            setSyncStatus('synced');
+          },
+          onClips: (remoteClips) => {
+            if (cancelled) return;
+            skipCloudPushRef.current = true;
+            lastPushedClipsRef.current = new Map(remoteClips.map((c) => [c.id, JSON.stringify(c)]));
+            setState((prev) => ({ ...prev, clips: remoteClips }));
+            setSyncStatus('synced');
+          },
+          onSources: (remoteSources) => {
+            if (cancelled) return;
+            skipCloudPushRef.current = true;
+            lastPushedSourcesRef.current = new Map(
+              remoteSources.map((src) => [src.id, JSON.stringify(src)])
+            );
+            setState((prev) => ({ ...prev, sources: remoteSources }));
+            setSyncStatus('synced');
+          },
+          onCampaignTopics: (remoteTopics) => {
+            if (cancelled) return;
+            skipCloudPushRef.current = true;
+            lastPushedTopicsRef.current = new Map(
+              remoteTopics.map((t) => [t.id, JSON.stringify(t)])
+            );
+            setState((prev) => ({ ...prev, campaignTopics: remoteTopics }));
+            setSyncStatus('synced');
+          },
+          onError: () => {
+            if (!cancelled) setSyncStatus('offline');
+          },
+        });
+      } catch {
+        if (!cancelled) {
+          cloudReadyRef.current = false;
+          setSyncStatus('offline');
+        }
+      }
+    }
+
+    void bootstrapCloud();
+    return () => {
+      cancelled = true;
+      cloudReadyRef.current = false;
+      if (unsubWorkspace) unsubWorkspace();
+    };
+  }, [authReady, authUser?.uid]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -103,6 +281,95 @@ export default function App() {
   useEffect(() => {
     saveState(state);
   }, [state]);
+
+  // Debounced differential sync to Firestore when signed in
+  useEffect(() => {
+    if (!authReady || !authUser?.uid || !cloudReadyRef.current) return;
+    if (skipCloudPushRef.current) {
+      skipCloudPushRef.current = false;
+      return;
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setSyncStatus('offline');
+      return;
+    }
+
+    const uid = authUser.uid;
+    const timer = window.setTimeout(async () => {
+      const current = stateRef.current;
+      const tasks: Promise<void>[] = [];
+
+      const nextSettingsSig = serializeCloudSettings(current.settings, current.lastRunAt);
+      if (nextSettingsSig !== lastPushedSettingsRef.current) {
+        lastPushedSettingsRef.current = nextSettingsSig;
+        tasks.push(pushSettingsToCloud(uid, current.settings, current.lastRunAt ?? ''));
+      }
+
+      const nextClipsMap = new Map<string, string>();
+      for (const clip of current.clips) {
+        const sig = JSON.stringify(clip);
+        nextClipsMap.set(clip.id, sig);
+        if (lastPushedClipsRef.current.get(clip.id) !== sig) {
+          tasks.push(pushClipToCloud(uid, clip));
+        }
+      }
+      for (const prevId of lastPushedClipsRef.current.keys()) {
+        if (!nextClipsMap.has(prevId)) {
+          tasks.push(deleteClipFromCloud(uid, prevId));
+        }
+      }
+      lastPushedClipsRef.current = nextClipsMap;
+
+      const nextSourcesMap = new Map<string, string>();
+      for (const src of current.sources) {
+        const sig = JSON.stringify(src);
+        nextSourcesMap.set(src.id, sig);
+        if (lastPushedSourcesRef.current.get(src.id) !== sig) {
+          tasks.push(pushSourceToCloud(uid, src));
+        }
+      }
+      for (const prevId of lastPushedSourcesRef.current.keys()) {
+        if (!nextSourcesMap.has(prevId)) {
+          tasks.push(deleteSourceFromCloud(uid, prevId));
+        }
+      }
+      lastPushedSourcesRef.current = nextSourcesMap;
+
+      const nextTopicsMap = new Map<string, string>();
+      for (const topic of current.campaignTopics ?? []) {
+        const sig = JSON.stringify(topic);
+        nextTopicsMap.set(topic.id, sig);
+        if (lastPushedTopicsRef.current.get(topic.id) !== sig) {
+          tasks.push(pushCampaignTopicToCloud(uid, topic));
+        }
+      }
+      for (const prevId of lastPushedTopicsRef.current.keys()) {
+        if (!nextTopicsMap.has(prevId)) {
+          tasks.push(deleteCampaignTopicFromCloud(uid, prevId));
+        }
+      }
+      lastPushedTopicsRef.current = nextTopicsMap;
+
+      if (tasks.length === 0) return;
+      setSyncStatus('syncing');
+      try {
+        await Promise.all(tasks);
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('offline');
+      }
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    authReady,
+    authUser?.uid,
+    state.settings,
+    state.lastRunAt,
+    state.clips,
+    state.sources,
+    state.campaignTopics,
+  ]);
 
   const winner = useMemo(
     () => computeWinningTopicForWindow(state.clips, state.settings.topicWindowDays),
@@ -548,6 +815,42 @@ export default function App() {
     setAutoRunSignal((n) => n + 1);
   }
 
+  function handleGenerateWeekQueue() {
+    const batch = buildWeeklyAutoQueue({
+      sources: state.sources,
+      campaignTopics: state.campaignTopics ?? [],
+      winningTheme: winner.theme,
+      publishTimes: state.settings.publishTimes,
+      uiLanguage: state.settings.uiLanguage,
+      count: 5,
+      mode: 'double_down',
+      existingClips: state.clips,
+    });
+    if (batch.length === 0) return;
+    setState((prev) => ({
+      ...prev,
+      clips: [...batch, ...prev.clips],
+      logs: [
+        {
+          id: `log-wk-${Date.now()}`,
+          timestamp: nowHHMM(),
+          nodeTitle: 'Weekly Auto Queue',
+          level: 'success' as const,
+          message: `Generated ${batch.length} balanced neutral Review clips across winning theme "${winner.theme}".`,
+        },
+        ...prev.logs,
+      ].slice(0, 60),
+    }));
+    notify(
+      state.settings.uiLanguage === 'ar'
+        ? `تم توليد ${batch.length} مقاطع محايدة لهاد الأسبوع فـ المراجعة.`
+        : state.settings.uiLanguage === 'bilingual'
+          ? `Added ${batch.length} weekly clips · تم توليد ${batch.length} مقاطع للأسبوع.`
+          : `Added ${batch.length} balanced weekly clips to Review.`,
+      'success'
+    );
+  }
+
   function handleToggleColorMode() {
     setState((prev) => ({
       ...prev,
@@ -571,6 +874,7 @@ export default function App() {
         activeScreen={activeScreen}
         copy={copy}
         isAr={state.settings.uiLanguage === 'ar'}
+        syncStatus={syncStatus}
         onNavigate={setActiveScreen}
         onNewClip={openNewClipModal}
         onNotify={notify}
@@ -582,7 +886,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-4 right-4 z-50 max-w-sm rounded-lg border px-4 py-2.5 text-xs font-semibold shadow-lg transition-all ${
+          className={`fixed bottom-20 md:bottom-4 right-4 z-50 max-w-sm rounded-lg border px-4 py-2.5 text-xs font-semibold shadow-lg transition-all ${
             toast.level === 'error'
               ? 'bg-red-700 border-red-600 text-white'
               : toast.level === 'success'
@@ -594,7 +898,7 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+      <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-24 md:pb-8">
         {activeScreen === 'dashboard' && (
           <DashboardView
             clips={state.clips}
@@ -611,9 +915,12 @@ export default function App() {
             uiLanguage={state.settings.uiLanguage}
             copy={copy}
             lastRunAt={state.lastRunAt}
+            bannedWords={state.settings.bannedWords}
+            neutralReplacements={state.settings.neutralReplacements}
             onToggleColorMode={handleToggleColorMode}
             onRunFlow={handleRunFlowFromDashboard}
             onNewClip={openNewClipModal}
+            onGenerateWeekQueue={handleGenerateWeekQueue}
             onOpenMomentFinder={() => openMomentFinder()}
             onOpenVideoGenerator={() => openVideoGenerator()}
             onOpenTopicAutomation={() => setTopicModalOpen(true)}
@@ -782,6 +1089,12 @@ export default function App() {
           onNotify={notify}
         />
       )}
+
+      <MobileBottomNav
+        activeScreen={activeScreen}
+        copy={copy}
+        onNavigate={setActiveScreen}
+      />
     </div>
   );
 }

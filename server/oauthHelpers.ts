@@ -382,6 +382,20 @@ export function getConnectedAccounts(
   return result;
 }
 
+export function getProviderSessionRecord(
+  sessionId: string | undefined,
+  provider: OAuthProviderId
+): ProviderSessionRecord | null {
+  if (!sessionId) return null;
+  const entry = sessions.get(sessionId);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    sessions.delete(sessionId);
+    return null;
+  }
+  return entry.providers[provider] ?? null;
+}
+
 export function removeProviderFromSession(
   sessionId: string | undefined,
   provider?: OAuthProviderId

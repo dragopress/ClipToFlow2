@@ -18,6 +18,7 @@ import {
   Moon,
   Pencil,
   Play,
+  Send,
   Sparkles,
   Sun,
   Trash2,
@@ -61,7 +62,9 @@ import {
   computeWaveformPeaks,
   renderReelToWebm,
 } from '../utils/videoRenderer';
+import { PublishClipModal } from './PublishClipModal';
 import { ReelPreview } from './ReelPreview';
+import { SwipeableClipCard } from './SwipeableClipCard';
 
 interface DashboardViewProps {
   clips: ClipItem[];
@@ -78,9 +81,12 @@ interface DashboardViewProps {
   uiLanguage: UiLanguage;
   copy: CopyBundle;
   lastRunAt: string | null;
+  bannedWords?: string[];
+  neutralReplacements?: Record<string, string>;
   onToggleColorMode: () => void;
   onRunFlow: () => void;
   onNewClip: () => void;
+  onGenerateWeekQueue?: () => void;
   onOpenMomentFinder: () => void;
   onOpenVideoGenerator: () => void;
   onOpenTopicAutomation: () => void;
@@ -121,9 +127,12 @@ export function DashboardView({
   uiLanguage,
   copy,
   lastRunAt,
+  bannedWords = [],
+  neutralReplacements = {},
   onToggleColorMode,
   onRunFlow,
   onNewClip,
+  onGenerateWeekQueue,
   onOpenMomentFinder,
   onOpenVideoGenerator,
   onOpenTopicAutomation,
@@ -138,6 +147,7 @@ export function DashboardView({
 }: DashboardViewProps) {
   const isAr = uiLanguage === 'ar';
   const [previewClip, setPreviewClip] = useState<ClipItem | null>(null);
+  const [directPublishClip, setDirectPublishClip] = useState<ClipItem | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'review' | 'scheduled' | 'published' | 'rejected'>('all');
   const [queueView, setQueueView] = useState<'list' | 'calendar'>('list');
@@ -494,6 +504,19 @@ export function DashboardView({
           >
             {colorMode === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
+
+          {onGenerateWeekQueue && (
+            <button
+              id="btn-generate-week"
+              type="button"
+              onClick={onGenerateWeekQueue}
+              title={copy.generateThisWeekHint}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <CalendarDays className="w-4 h-4" aria-hidden="true" />
+              {copy.generateThisWeek}
+            </button>
+          )}
 
           <button
             type="button"
@@ -872,13 +895,30 @@ export function DashboardView({
             </div>
           ) : (
             <div className="divide-y divide-neutral-200/80 dark:divide-neutral-800/80">
+              {(statusFilter === 'all' || statusFilter === 'review') && (
+                <div className="md:hidden px-5 py-2 text-[11px] text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0D0E10]/60">
+                  {copy.swipeHint}
+                </div>
+              )}
               {visibleClips.map((clip) => {
                 const isPublishing = publishingClipId === clip.id;
                 const safePermalink = clip.permalink && isSafeHttpUrl(clip.permalink) ? clip.permalink : null;
                 const isChecked = selectedIds.has(clip.id);
+                const canApprove = clip.status === 'review' || clip.status === 'rejected';
+                const canReject = clip.status === 'review' || clip.status === 'scheduled';
                 return (
-                  <div
+                  <SwipeableClipCard
                     key={clip.id}
+                    canApprove={canApprove}
+                    canReject={canReject}
+                    approveLabel={copy.swipeApprove}
+                    rejectLabel={copy.swipeReject}
+                    isRtl={isAr}
+                    disabled={isPublishing}
+                    onApprove={() => onUpdateClipStatus(clip.id, 'scheduled')}
+                    onReject={() => onUpdateClipStatus(clip.id, 'rejected')}
+                  >
+                  <div
                     className={`px-5 py-4 space-y-3 transition-colors ${
                       isChecked
                         ? 'bg-[#E8590C]/[0.04] dark:bg-[#E8590C]/[0.08]'
@@ -1051,6 +1091,17 @@ export function DashboardView({
                       {(clip.status === 'review' || clip.status === 'scheduled') && (
                         <button
                           type="button"
+                          onClick={() => setDirectPublishClip(clip)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold text-white bg-[#E8590C] hover:bg-[#D04E09] cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                          {copy.publishBtn}
+                        </button>
+                      )}
+
+                      {(clip.status === 'review' || clip.status === 'scheduled') && (
+                        <button
+                          type="button"
                           onClick={() => {
                             setPublishingClipId(clip.id);
                             setPermalinkInput(clip.permalink ?? '');
@@ -1192,6 +1243,7 @@ export function DashboardView({
                       </div>
                     )}
                   </div>
+                  </SwipeableClipCard>
                 );
               })}
             </div>
@@ -1488,6 +1540,29 @@ export function DashboardView({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Direct Publish to Instagram / TikTok Modal */}
+      {directPublishClip && (
+        <PublishClipModal
+          clip={directPublishClip}
+          isAr={isAr}
+          bannedWords={bannedWords}
+          neutralReplacements={neutralReplacements}
+          onClose={() => setDirectPublishClip(null)}
+          onOpenSettings={() => {
+            setDirectPublishClip(null);
+            onNavigate('settings');
+          }}
+          onPublished={(clipId, permalink) => {
+            onUpdateClipStatus(clipId, 'published', {
+              permalink,
+              startTimer: true,
+            });
+            setDirectPublishClip(null);
+          }}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

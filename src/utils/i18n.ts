@@ -140,6 +140,15 @@ export interface CopyBundle {
   resetDemoHint: string;
   resetDemoBtn: string;
   confirmResetBtn: string;
+  generateThisWeek: string;
+  generateThisWeekHint: string;
+  publishBtn: string;
+  syncSynced: string;
+  syncSyncing: string;
+  syncOffline: string;
+  swipeApprove: string;
+  swipeReject: string;
+  swipeHint: string;
 }
 
 const EN: CopyBundle = {
@@ -282,6 +291,15 @@ const EN: CopyBundle = {
   resetDemoHint: 'Restores the initial Debate ep. 1 demo clip, sources, 12-node layout, and default settings.',
   resetDemoBtn: 'Reset demo data',
   confirmResetBtn: 'Confirm reset',
+  generateThisWeek: 'Generate This Week',
+  generateThisWeekHint: 'Build 5 balanced neutral Reels linked to your debates & campaigns',
+  publishBtn: 'Publish',
+  syncSynced: 'Synced',
+  syncSyncing: 'Syncing…',
+  syncOffline: 'Offline cache',
+  swipeApprove: 'Approve',
+  swipeReject: 'Reject',
+  swipeHint: 'Swipe right to approve · left to reject',
 };
 
 const AR: CopyBundle = {
@@ -424,6 +442,15 @@ const AR: CopyBundle = {
   resetDemoHint: 'يستعيد المقطع والمصادر التجريبية والخطوات الـ12 والإعدادات الافتراضية.',
   resetDemoBtn: 'إعادة البيانات التجريبية',
   confirmResetBtn: 'تأكيد إعادة الضبط',
+  generateThisWeek: 'جهّز هاد الأسبوع',
+  generateThisWeekHint: 'ولّد 5 مقاطع محايدة ومتوازنة مرتبطة بالنقاشات والحملات',
+  publishBtn: 'نشر مباشر',
+  syncSynced: 'مُزامَن',
+  syncSyncing: 'جاري المزامنة…',
+  syncOffline: 'نسخة محلية',
+  swipeApprove: 'اعتماد',
+  swipeReject: 'رفض',
+  swipeHint: 'اسحب لليمين للاعتماد · لليسار للرفض',
 };
 
 const BILINGUAL: CopyBundle = {
@@ -448,8 +475,17 @@ const BILINGUAL: CopyBundle = {
   autoAddFromLink: 'Auto-add from link',
   licenseMissingTitle: 'License / Permission proof not found',
   provideProofPlaceholder: 'Provide proof (e.g. Written permission, CC-BY 4.0, Content Rewards)...',
-  saveWithProof: 'Save with proof',
+  saveWithProof: 'Save with proof · حفظ',
   skipProof: 'Skip proof (keep blocked)',
+  generateThisWeek: 'Generate This Week · جهّز الأسبوع',
+  generateThisWeekHint: '5 balanced neutral Reels · 5 مقاطع محايدة ومتوازنة',
+  publishBtn: 'Publish · نشر',
+  syncSynced: 'Synced · مُزامَن',
+  syncSyncing: 'Syncing… · مزامنة',
+  syncOffline: 'Offline · محلي',
+  swipeApprove: 'Approve · اعتماد',
+  swipeReject: 'Reject · رفض',
+  swipeHint: 'Swipe right to approve · اسحب للاعتماد',
 };
 
 export function getCopy(lang: UiLanguage): CopyBundle {

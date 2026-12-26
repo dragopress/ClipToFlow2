@@ -47,10 +47,16 @@ import {
 import {
   buildClipFromPlannedTopic,
   buildScriptFromPlannedTopic,
+  buildWeeklyAutoQueue,
   buildWeeklySlots,
   computeTopicDistribution,
   computeWinningTopicForWindow,
 } from './topicAutomation';
+import {
+  sanitizeFirestoreId,
+  toFirestoreClip,
+  toFirestoreSettings,
+} from './firestoreSync';
 import {
   buildScriptFromContentPack,
   buildSrtFromEpisodeTranscript,
@@ -1666,4 +1672,77 @@ test('androidWorkflow validates package ID/SHA-256, tracks progress, and emits v
   assert.ok(/[\u0600-\u06FF]/.test(guideAr));
 });
 
+test('buildWeeklyAutoQueue creates 5 balanced neutral Review clips mixing Debates and Campaigns across languages', () => {
+  const bilingualBatch = buildWeeklyAutoQueue({
+    sources: DEFAULT_SOURCES,
+    winningTheme: 'cosmos',
+    publishTimes: ['12:00', '18:00', '21:00'],
+    uiLanguage: 'bilingual',
+    count: 5,
+    mode: 'double_down',
+    existingClips: DEFAULT_CLIPS,
+  });
+  assert.equal(bilingualBatch.length, 5);
+  for (const clip of bilingualBatch) {
+    assert.equal(clip.status, 'review');
+    assert.ok(clip.hook.length <= 80);
+    assert.ok(clip.transcriptSnippet.length > 0);
+    assert.equal(checkNeutrality(clip.hook, clip.caption, DEFAULT_BANNED_WORDS).ok, true);
+  }
+  const hasArabic = bilingualBatch.some((c) => /[\u0600-\u06FF]/.test(c.hook));
+  const hasEnglish = bilingualBatch.some((c) => /[a-zA-Z]{3,}/.test(c.hook));
+  assert.equal(hasArabic, true);
+  assert.equal(hasEnglish, true);
 
+  const arBatch = buildWeeklyAutoQueue({
+    sources: DEFAULT_SOURCES,
+    winningTheme: 'morality',
+    publishTimes: ['18:00'],
+    uiLanguage: 'ar',
+    count: 4,
+    mode: 'balanced',
+  });
+  assert.equal(arBatch.length, 4);
+  assert.ok(arBatch.every((c) => /[\u0600-\u06FF]/.test(c.hook)));
+});
+
+test('firestoreSync helpers sanitize IDs, strip undefined fields, clamp bounds, and omit secret keys', () => {
+  assert.equal(sanitizeFirestoreId('clip/01 bad id!'), 'clip_01_bad_id_');
+  assert.ok(sanitizeFirestoreId('').startsWith('item_'));
+
+  const settingsPayload = toFirestoreSettings(
+    'user_123',
+    {
+      ...DEFAULT_SETTINGS,
+      topicWindowDays: 999,
+      apiKeys: {
+        anthropicKey: 'secret-anthropic',
+        openaiKey: 'secret-openai',
+        instagramToken: 'secret-ig',
+        facebookToken: '',
+        tiktokToken: '',
+        youtubeApiKey: '',
+      },
+      mcp: { enabled: true, serverLabel: 'MCP', serverUrl: 'https://mcp.local', authToken: 'tok', notes: '' },
+    },
+    'Today, 12:00'
+  );
+  assert.equal(settingsPayload.ownerId, 'user_123');
+  assert.equal(settingsPayload.topicWindowDays, 30);
+  assert.equal('apiKeys' in settingsPayload, false);
+  assert.equal('mcp' in settingsPayload, false);
+  assert.equal('socialLinks' in settingsPayload, false);
+  assert.equal('aiLinks' in settingsPayload, false);
+
+  const clipPayload = toFirestoreClip('user_123', {
+    ...DEFAULT_CLIPS[0],
+    id: 'bad/id with spaces',
+    views: -50,
+    durationSec: 9999,
+    permalink: undefined,
+  });
+  assert.equal(clipPayload.id, 'bad_id_with_spaces');
+  assert.equal(clipPayload.views, 0);
+  assert.equal(clipPayload.durationSec, 3600);
+  assert.equal('permalink' in clipPayload, false);
+});
