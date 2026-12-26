@@ -2,6 +2,15 @@ name: ClipFlow Android Release
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "server.ts"
+      - "vite.config.ts"
+      - "twa-manifest.json"
+      - "app/**"
+      - ".github/workflows/build-android.yml"
   push:
     branches: [main]
     paths:
@@ -47,6 +56,8 @@ jobs:
             echo "::error::Bubblewrap Android project is not committed yet. Run bash scripts/init-android-twa.sh locally, set minSdk 26 / targetSdk 35, then commit the generated Gradle project."
             exit 1
           fi
+      - name: Verify Android SDK levels
+        run: bash scripts/verify-android-sdk.sh
       - name: Restore upload keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
