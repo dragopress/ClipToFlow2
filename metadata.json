@@ -1,0 +1,6 @@
+{
+  "name": "ClipFlow",
+  "description": "Automate respectful, neutral Instagram Reels from permitted debate and podcast videos with a visual pipeline, neutrality guardrails, and topic analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
