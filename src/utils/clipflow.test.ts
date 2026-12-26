@@ -94,6 +94,17 @@ import {
   parseLaunchAction,
 } from './pwa';
 import {
+  computeAndroidWorkflowProgress,
+  createDefaultAndroidWorkflow,
+  generateAndroidBuildGuideMarkdown,
+  generateAssetLinksJson,
+  generateGitHubAndroidWorkflowYaml,
+  generateTwaManifest,
+  isValidAndroidPackageId,
+  isValidSha256Fingerprint,
+  validateAndroidConfig,
+} from './androidWorkflow';
+import {
   buildOfflineSlideshowDeck,
   buildSourceCaptionExcerpt,
   getSlideshowTotalDurationSec,
@@ -1598,4 +1609,61 @@ test('Android PWA helpers parse launcher shortcuts, detect platforms, and build 
   const unsafeGuide = buildAndroidPackageCommands('javascript:alert(1)');
   assert.equal(unsafeGuide.origin, 'https://your-app-domain.com');
 });
+
+test('androidWorkflow validates package ID/SHA-256, tracks progress, and emits valid TWA/CI files', () => {
+  const validSha = Array.from({ length: 32 }, () => 'AA').join(':');
+  assert.equal(isValidAndroidPackageId('com.cliptoflow.app'), true);
+  assert.equal(isValidAndroidPackageId('Bad.ID'), false);
+  assert.equal(isValidAndroidPackageId('singleword'), false);
+  assert.equal(isValidSha256Fingerprint(validSha), true);
+  assert.equal(isValidSha256Fingerprint('AA:BB'), false);
+
+  const cfg = createDefaultAndroidWorkflow('https://ais-pre-example.run.app');
+  const initialValidation = validateAndroidConfig(cfg);
+  assert.equal(initialValidation.valid, true);
+  assert.ok(initialValidation.warnings.length >= 1);
+
+  const initialProgress = computeAndroidWorkflowProgress(cfg);
+  assert.equal(initialProgress.totalCount, 6);
+  assert.equal(initialProgress.steps.find((s) => s.id === 'vision')?.status, 'done');
+  assert.equal(initialProgress.steps.find((s) => s.id === 'signing')?.status, 'pending');
+
+  const invalidCfg = { ...cfg, packageId: 'INVALID', shortName: 'ThisNameIsWayTooLong' };
+  const badValidation = validateAndroidConfig(invalidCfg);
+  assert.equal(badValidation.valid, false);
+  assert.ok(badValidation.errors.length >= 2);
+
+  const signedCfg = { ...cfg, sha256Fingerprint: validSha };
+  const twa = generateTwaManifest(signedCfg) as {
+    packageId: string;
+    host: string;
+    fingerprints: Array<{ value: string }>;
+    shortcuts: unknown[];
+  };
+  assert.equal(twa.packageId, 'com.cliptoflow.app');
+  assert.equal(twa.host, 'ais-pre-example.run.app');
+  assert.equal(twa.fingerprints[0].value, validSha);
+  assert.equal(twa.shortcuts.length, 4);
+
+  const links = generateAssetLinksJson(signedCfg) as Array<{
+    target: { package_name: string; sha256_cert_fingerprints: string[] };
+  }>;
+  assert.equal(links[0].target.package_name, 'com.cliptoflow.app');
+  assert.equal(links[0].target.sha256_cert_fingerprints[0], validSha);
+
+  const placeholderLinks = generateAssetLinksJson(cfg) as Array<{
+    target: { sha256_cert_fingerprints: string[] };
+  }>;
+  assert.equal(placeholderLinks[0].target.sha256_cert_fingerprints[0], '<YOUR_SHA256_FINGERPRINT>');
+
+  const yaml = generateGitHubAndroidWorkflowYaml(signedCfg);
+  assert.ok(yaml.includes('bubblewrap'));
+  assert.ok(yaml.includes('ANDROID_KEYSTORE_BASE64'));
+
+  const guideEn = generateAndroidBuildGuideMarkdown(signedCfg, false);
+  const guideAr = generateAndroidBuildGuideMarkdown(signedCfg, true);
+  assert.ok(guideEn.includes('PWABuilder'));
+  assert.ok(/[\u0600-\u06FF]/.test(guideAr));
+});
+
 
