@@ -9,6 +9,8 @@ import {
   FileText,
   Film,
   GalleryHorizontalEnd,
+  Gauge,
+  Globe,
   Image as ImageIcon,
   Info,
   Link2,
@@ -89,6 +91,9 @@ import {
   sanitizeDownloadFilename,
 } from '../utils/referenceMaterials';
 import { downloadBlob } from '../utils/storage';
+import type { AiDecisionVerdict } from '../utils/aiHelpers';
+import { AiDecisionBadge } from './AiDecisionBadge';
+import { SearchGroundingPanel } from './SearchGroundingPanel';
 import { SlideshowGeneratorPanel } from './SlideshowGeneratorPanel';
 
 interface VideoGeneratorModalProps {
@@ -162,6 +167,9 @@ export function VideoGeneratorModal({
 }: VideoGeneratorModalProps) {
   const isAr = uiLanguage === 'ar';
   const [studioMode, setStudioMode] = useState<'video' | 'slideshow'>(initialMode);
+  const [showFactCheck, setShowFactCheck] = useState(false);
+  const [scoringHook, setScoringHook] = useState(false);
+  const [hookVerdict, setHookVerdict] = useState<AiDecisionVerdict | null>(null);
   const permittedSources = useMemo(() => sources.filter((s) => s.permission), [sources]);
   const initialSourceObj =
     initialSource ??
@@ -2767,7 +2775,19 @@ export function VideoGeneratorModal({
                 onChange={(e) => setPrompt(e.target.value)}
                 className="bidi-text w-full px-3 py-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#0D0E10] text-sm text-neutral-900 dark:text-neutral-100"
               />
-              <div className="mt-2 flex items-center justify-end">
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowFactCheck((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                    showFactCheck
+                      ? 'border-[#E8590C] bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C]'
+                      : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-300 hover:bg-neutral-50 dark:hover:bg-neutral-800'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+                  {isAr ? 'تحقق من الحقائق (Google)' : 'Fact-Check (Google)'}
+                </button>
                 <button
                   type="button"
                   onClick={handleGenerateScript}
@@ -2796,6 +2816,21 @@ export function VideoGeneratorModal({
                           : 'Generate Storyboard Scenes'}
                 </button>
               </div>
+              {showFactCheck && (
+                <div className="mt-2">
+                  <SearchGroundingPanel
+                    initialQuery={script.hook || prompt.slice(0, 140)}
+                    context={prompt}
+                    isAr={isAr}
+                    onClose={() => setShowFactCheck(false)}
+                    placeholder={
+                      isAr
+                        ? 'تحقق من معلومة أو ترند قبل التصوير...'
+                        : 'Fact-check a claim, stat, or recent update...'
+                    }
+                  />
+                </div>
+              )}
             </div>
 
             {usedMediaFirstScript && (
@@ -3142,21 +3177,66 @@ export function VideoGeneratorModal({
                 </span>
               </div>
             ) : (
-              <div
-                className={`rounded-lg px-3 py-2 text-xs flex items-center gap-2 ${
-                  neutrality.ok
-                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
-                    : 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
-                }`}
-              >
-                {neutrality.ok ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-                )}
-                <span dir="auto" className="bidi-text font-medium">
-                  {neutrality.logMessage}
-                </span>
+              <div className="space-y-2">
+                <div
+                  className={`rounded-lg px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                    neutrality.ok
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {neutrality.ok ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    )}
+                    <span dir="auto" className="bidi-text font-medium">
+                      {neutrality.logMessage}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={scoringHook}
+                    onClick={async () => {
+                      setScoringHook(true);
+                      try {
+                        const res = await fetch('/api/ai/decide', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            kind: 'clip',
+                            title: script.title,
+                            hook: script.hook,
+                            caption: script.scenes.map((s) => s.caption).join(' '),
+                            permissionFlag: true,
+                          }),
+                        });
+                        const payload = (await res.json().catch(() => ({}))) as {
+                          verdict?: AiDecisionVerdict;
+                          error?: string;
+                        };
+                        if (!res.ok || !payload.verdict) {
+                          throw new Error(payload.error || `Scoring failed (HTTP ${res.status}).`);
+                        }
+                        setHookVerdict(payload.verdict);
+                      } catch (err) {
+                        onNotify(err instanceof Error ? err.message : 'Hook scoring failed.', 'error');
+                      } finally {
+                        setScoringHook(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-current/30 bg-white/70 dark:bg-black/20 text-[11px] font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    {scoringHook ? (
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Gauge className="w-3 h-3" aria-hidden="true" />
+                    )}
+                    {isAr ? 'تقييم الهوك' : 'Score Hook'}
+                  </button>
+                </div>
+                {hookVerdict && <AiDecisionBadge verdict={hookVerdict} isAr={isAr} />}
               </div>
             )}
 

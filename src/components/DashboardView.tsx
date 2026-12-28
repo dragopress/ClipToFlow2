@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Eye,
   Film,
+  Gauge,
   Link2,
   List,
   Loader2,
@@ -64,6 +65,8 @@ import {
   computeWaveformPeaks,
   renderReelToWebm,
 } from '../utils/videoRenderer';
+import type { AiDecisionVerdict } from '../utils/aiHelpers';
+import { AiDecisionBadge } from './AiDecisionBadge';
 import { PublishClipModal } from './PublishClipModal';
 import { QuickShareModal } from './QuickShareModal';
 import { ReelPreview } from './ReelPreview';
@@ -174,6 +177,41 @@ export function DashboardView({
     itemProgress: number;
   } | null>(null);
   const batchAbortRef = useRef<AbortController | null>(null);
+  const [decisionByClip, setDecisionByClip] = useState<Record<string, AiDecisionVerdict>>({});
+  const [scoringClipId, setScoringClipId] = useState<string | null>(null);
+
+  async function handleScoreClip(clip: ClipItem) {
+    setScoringClipId(clip.id);
+    try {
+      const res = await fetch('/api/ai/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'clip',
+          title: clip.sourceTitle,
+          hook: clip.hook,
+          caption: clip.caption,
+          permissionFlag: true,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        verdict?: AiDecisionVerdict;
+        error?: string;
+      };
+      if (!res.ok || !payload.verdict) {
+        throw new Error(payload.error || `Scoring failed (HTTP ${res.status}).`);
+      }
+      setDecisionByClip((prev) => ({ ...prev, [clip.id]: payload.verdict! }));
+      onNotify(
+        `Clip score: ${payload.verdict.summaryBadge}${payload.verdict.hookScore !== null ? ` (${payload.verdict.hookScore.toFixed(1)}/4 hook)` : ''}`,
+        'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Decision AI scoring failed.', 'error');
+    } finally {
+      setScoringClipId(null);
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -975,6 +1013,11 @@ export function DashboardView({
                           {clip.sourceTitle} · {clip.timeRange}
                           {clip.comments > 0 ? ` · ${clip.comments} comments` : ''}
                         </div>
+                        {decisionByClip[clip.id] && (
+                          <div className="pt-0.5">
+                            <AiDecisionBadge verdict={decisionByClip[clip.id]} isAr={isAr} compact />
+                          </div>
+                        )}
                       </div>
                       </div>
 
@@ -1000,6 +1043,20 @@ export function DashboardView({
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           ) : (
                             <Archive className="w-3.5 h-3.5 text-[#E8590C]" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleScoreClip(clip)}
+                          disabled={scoringClipId === clip.id}
+                          aria-label={`AI score ${clip.hook}`}
+                          title={isAr ? 'تقييم الهوك والحياد بالذكاء الاصطناعي' : 'Score hook & neutrality with Decision AI'}
+                          className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          {scoringClipId === clip.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Gauge className="w-3.5 h-3.5 text-[#E8590C]" />
                           )}
                         </button>
                         <button

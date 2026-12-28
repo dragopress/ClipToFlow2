@@ -49,6 +49,7 @@ import {
   type ConnectedInstagramPage,
   type OAuthProviderId,
 } from './server/oauthHelpers.ts';
+import { registerAiFeatureRoutes } from './server/aiFeatures.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -391,6 +392,7 @@ async function startServer() {
     const sessionId = cookies[SESSION_COOKIE_NAME];
     const igRec = getProviderSessionRecord(sessionId, 'instagram');
     const ttRec = getProviderSessionRecord(sessionId, 'tiktok');
+    const ytRec = getProviderSessionRecord(sessionId, 'youtube');
     res.json({
       instagram: {
         connected: Boolean(igRec?.accessToken),
@@ -405,8 +407,16 @@ async function startServer() {
         displayName: ttRec?.account.displayName ?? null,
         accountId: ttRec?.account.accountId ?? null,
       },
+      youtube: {
+        connected: Boolean(ytRec?.accessToken),
+        ready: Boolean(ytRec?.accessToken),
+        displayName: ytRec?.account.displayName ?? null,
+        accountId: ytRec?.account.accountId ?? null,
+      },
     });
   });
+
+  registerAiFeatureRoutes(app);
 
   app.post('/api/publish/instagram', async (req, res) => {
     if (!isAllowedRequestOrigin(req.headers.origin)) {

@@ -1,12 +1,15 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
   CheckCircle2,
+  FileUp,
   Film,
+  Globe,
   Link2,
   Loader2,
   ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type {
@@ -15,16 +18,25 @@ import type {
   SourceItem,
 } from '../types/clipflow';
 import {
+  type AiDecisionVerdict,
+  type DocAnalysisResult,
+  stripDataUrlPrefix,
+  validateDocUpload,
+} from '../utils/aiHelpers';
+import {
   buildOfflineCampaignInspection,
   deriveCampaignTopicsFromSource,
 } from '../utils/campaignTopics';
 import { isQuotaOrUnavailableError } from '../utils/offlineFallback';
 import {
+  classifyReferenceMaterialUrl,
   mergeReferenceMaterials,
   partitionReferenceMaterials,
   sanitizeReferenceMaterials,
 } from '../utils/referenceMaterials';
+import { AiDecisionBadge } from './AiDecisionBadge';
 import { ReferenceMaterialsList } from './ReferenceMaterialsList';
+import { SearchGroundingPanel } from './SearchGroundingPanel';
 import { SocialLoginButtons } from './SocialLoginButtons';
 
 interface CampaignImportModalProps {
@@ -32,6 +44,7 @@ interface CampaignImportModalProps {
   onClose: () => void;
   onSaveSource: (source: SourceItem, isUpdate: boolean) => void;
   onOpenVideoGenerator?: (source: SourceItem) => void;
+  onSaveAndBuildFromMedia?: (source: SourceItem) => void;
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
 }
 
@@ -40,6 +53,7 @@ export function CampaignImportModal({
   onClose,
   onSaveSource,
   onOpenVideoGenerator,
+  onSaveAndBuildFromMedia,
   onNotify,
 }: CampaignImportModalProps) {
   const [url, setUrl] = useState(initialSource?.url ?? '');
@@ -54,6 +68,145 @@ export function CampaignImportModal({
   const [editablePermission, setEditablePermission] = useState(
     initialSource?.permission ?? false
   );
+  const [docQuestion, setDocQuestion] = useState('');
+  const [docLoading, setDocLoading] = useState(false);
+  const [docError, setDocError] = useState<string | null>(null);
+  const [docResult, setDocResult] = useState<DocAnalysisResult | null>(null);
+  const [docName, setDocName] = useState<string | null>(null);
+  const [decisionLoading, setDecisionLoading] = useState(false);
+  const [decisionVerdict, setDecisionVerdict] = useState<AiDecisionVerdict | null>(null);
+  const [showSearchCheck, setShowSearchCheck] = useState(false);
+  const docInputRef = useRef<HTMLInputElement>(null);
+
+  async function handleAnalyzeDocument(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const validation = validateDocUpload(file.name, file.type, file.size);
+    if (!validation.ok) {
+      setDocError(validation.error || 'Unsupported file.');
+      return;
+    }
+
+    setDocLoading(true);
+    setDocError(null);
+    setDocName(file.name);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Could not read the selected file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/ai/analyze-doc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: file.name,
+          mimeType: validation.mimeType,
+          dataBase64: stripDataUrlPrefix(dataUrl),
+          question: docQuestion.trim(),
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        result?: DocAnalysisResult;
+        error?: string;
+      };
+      if (!res.ok || !payload.result) {
+        throw new Error(payload.error || `Document analysis failed (HTTP ${res.status}).`);
+      }
+
+      const analysis = payload.result;
+      setDocResult(analysis);
+      const ext = analysis.extractedCampaign;
+
+      const docRefs: CampaignReferenceMaterial[] = ext.referenceUrls.map((refUrl) => ({
+        url: refUrl,
+        kind: classifyReferenceMaterialUrl(refUrl) ?? 'doc',
+        title: refUrl.split('/').pop() || 'Document reference',
+        source: 'ai' as const,
+      }));
+
+      setResult((prev) => {
+        const mergedRefs = mergeReferenceMaterials(prev?.referenceMaterials, docRefs);
+        const nextTitle = prev?.title || ext.title || file.name.replace(/\.[^.]+$/, '');
+        const nextPerm =
+          typeof ext.permissionSignal === 'boolean'
+            ? ext.permissionSignal
+            : prev?.permission ?? false;
+        const nextLicense =
+          ext.licenseNote || prev?.license || `Brief analyzed: ${file.name}`;
+        const nextInspection: CampaignInspection = {
+          title: nextTitle,
+          url: prev?.url || url.trim() || `https://document.local/${encodeURIComponent(file.name)}`,
+          license: nextLicense,
+          permission: nextPerm,
+          cpmUsd: ext.cpmUsd ?? prev?.cpmUsd,
+          submissionWindowMin: ext.submissionWindowMin ?? prev?.submissionWindowMin,
+          requiredHashtags: Array.from(
+            new Set([...(prev?.requiredHashtags ?? []), ...ext.requiredHashtags])
+          ),
+          bannedContentRules: Array.from(
+            new Set([...(prev?.bannedContentRules ?? []), ...ext.bannedContentRules])
+          ),
+          rulesSummary: analysis.summary || prev?.rulesSummary || '',
+          urlAccessible: prev?.urlAccessible ?? true,
+          checkedAt: new Date().toISOString(),
+          checks: prev?.checks ?? [],
+          suggestedTopics: prev?.suggestedTopics,
+          ...(mergedRefs.length > 0 ? { referenceMaterials: mergedRefs } : {}),
+        };
+        setEditableTitle(nextInspection.title);
+        setEditableLicense(nextInspection.license);
+        setEditablePermission(nextInspection.permission);
+        return nextInspection;
+      });
+      setRulesText((prev) =>
+        [prev.trim(), analysis.summary, ...analysis.keyPoints].filter(Boolean).join('\n')
+      );
+      onNotify(`Analyzed "${file.name}" and extracted campaign details.`, 'success');
+    } catch (err) {
+      setDocError(err instanceof Error ? err.message : 'Could not analyze document.');
+    } finally {
+      setDocLoading(false);
+    }
+  }
+
+  async function handleRunDecisionScore() {
+    if (!result) return;
+    setDecisionLoading(true);
+    try {
+      const parts = partitionReferenceMaterials(result.referenceMaterials);
+      const res = await fetch('/api/ai/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'campaign',
+          title: editableTitle || result.title,
+          license: editableLicense || result.license,
+          rulesSummary: [result.rulesSummary, rulesText.trim()].filter(Boolean).join('\n'),
+          url: result.url,
+          hasVideo: parts.directVideos.length > 0,
+          hasImages: parts.directImages.length > 0,
+          permissionFlag: editablePermission,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        verdict?: AiDecisionVerdict;
+        error?: string;
+      };
+      if (!res.ok || !payload.verdict) {
+        throw new Error(payload.error || `Scoring failed (HTTP ${res.status}).`);
+      }
+      setDecisionVerdict(payload.verdict);
+      onNotify(`Decision AI: ${payload.verdict.summaryBadge} — ${payload.verdict.workflowLabel}`, 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Decision AI scoring failed.', 'error');
+    } finally {
+      setDecisionLoading(false);
+    }
+  }
 
   async function handleInspect(e: React.FormEvent) {
     e.preventDefault();
@@ -254,9 +407,15 @@ export function CampaignImportModal({
   function handleCommitAndGenerateVideo() {
     const source = buildCommittedSource();
     if (!source) return;
+    const parts = partitionReferenceMaterials(source.campaignRules?.referenceMaterials);
+    const hasMedia = parts.directVideos.length > 0 || parts.directImages.length > 0;
     onSaveSource(source, Boolean(initialSource));
     onClose();
-    onOpenVideoGenerator?.(source);
+    if (hasMedia && onSaveAndBuildFromMedia) {
+      onSaveAndBuildFromMedia(source);
+    } else {
+      onOpenVideoGenerator?.(source);
+    }
   }
 
   return (
@@ -332,7 +491,37 @@ export function CampaignImportModal({
               />
             </div>
 
-            <div className="flex items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={docInputRef}
+                  type="file"
+                  accept=".pdf,.docx,.xlsx,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                  onChange={handleAnalyzeDocument}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => docInputRef.current?.click()}
+                  disabled={docLoading}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#0D0E10] hover:bg-neutral-50 dark:hover:bg-neutral-800 disabled:opacity-60 text-xs font-semibold text-neutral-800 dark:text-neutral-100 cursor-pointer"
+                >
+                  {docLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E8590C]" aria-hidden="true" />
+                  ) : (
+                    <FileUp className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+                  )}
+                  {docLoading ? 'Analyzing file...' : 'Analyze Brief (.pdf/.docx/.xlsx/.pptx)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowSearchCheck((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#0D0E10] hover:bg-neutral-50 dark:hover:bg-neutral-800 text-xs font-semibold text-neutral-800 dark:text-neutral-100 cursor-pointer"
+                >
+                  <Globe className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+                  Web Check
+                </button>
+              </div>
               <button
                 type="submit"
                 disabled={loading}
@@ -346,7 +535,61 @@ export function CampaignImportModal({
                 {loading ? 'Checking rules...' : 'Fetch & Check Rules'}
               </button>
             </div>
+            <input
+              type="text"
+              dir="auto"
+              value={docQuestion}
+              onChange={(e) => setDocQuestion(e.target.value)}
+              placeholder="Optional question for uploaded brief (e.g. What is the payout cap or watermark rule?)"
+              className="bidi-text w-full px-3 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#0D0E10]/70 text-xs text-neutral-900 dark:text-neutral-100"
+            />
           </form>
+
+          {docError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-300"
+            >
+              {docError}
+            </div>
+          )}
+
+          {docResult && (
+            <div className="rounded-xl border border-[#E8590C]/30 bg-[#E8590C]/[0.05] p-3.5 space-y-2 text-xs">
+              <div className="font-semibold text-neutral-900 dark:text-neutral-100">
+                Document Insights{docName ? ` — ${docName}` : ''}
+              </div>
+              <p dir="auto" className="bidi-text text-neutral-700 dark:text-neutral-300 leading-relaxed">
+                {docResult.summary}
+              </p>
+              {docResult.answer && (
+                <div className="rounded-lg bg-white dark:bg-[#15171A] border border-neutral-200 dark:border-neutral-800 px-3 py-2">
+                  <span className="font-semibold text-[#C2410C] dark:text-[#FB923C]">Answer: </span>
+                  <span dir="auto" className="bidi-text text-neutral-800 dark:text-neutral-200">
+                    {docResult.answer}
+                  </span>
+                </div>
+              )}
+              {docResult.keyPoints.length > 0 && (
+                <ul className="list-disc ps-5 space-y-0.5 text-neutral-700 dark:text-neutral-300">
+                  {docResult.keyPoints.map((pt, i) => (
+                    <li key={i} dir="auto" className="bidi-text">
+                      {pt}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {showSearchCheck && (
+            <SearchGroundingPanel
+              initialQuery={editableTitle || result?.title || url.trim()}
+              context={rulesText.trim() || result?.rulesSummary || ''}
+              onClose={() => setShowSearchCheck(false)}
+              placeholder="Verify campaign rules, creator news, or claims on Google..."
+            />
+          )}
 
           {error && (
             <div
@@ -363,26 +606,43 @@ export function CampaignImportModal({
                 <div className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
                   Extracted Source & Rules Summary
                 </div>
-                <span
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold ${
-                    editablePermission
-                      ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300'
-                      : 'bg-red-100 dark:bg-red-950/70 text-red-800 dark:text-red-300'
-                  }`}
-                >
-                  {editablePermission ? (
-                    <>
-                      <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
-                      Permitted
-                    </>
-                  ) : (
-                    <>
-                      <Ban className="w-3 h-3" aria-hidden="true" />
-                      BLOCKED - Verify first
-                    </>
-                  )}
-                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRunDecisionScore}
+                    disabled={decisionLoading}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#15171A] hover:border-[#E8590C]/60 text-[11px] font-semibold text-neutral-700 dark:text-neutral-200 disabled:opacity-60 cursor-pointer"
+                  >
+                    {decisionLoading ? (
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Sparkles className="w-3 h-3 text-[#E8590C]" aria-hidden="true" />
+                    )}
+                    Score Campaign
+                  </button>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold ${
+                      editablePermission
+                        ? 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300'
+                        : 'bg-red-100 dark:bg-red-950/70 text-red-800 dark:text-red-300'
+                    }`}
+                  >
+                    {editablePermission ? (
+                      <>
+                        <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                        Permitted
+                      </>
+                    ) : (
+                      <>
+                        <Ban className="w-3 h-3" aria-hidden="true" />
+                        BLOCKED - Verify first
+                      </>
+                    )}
+                  </span>
+                </div>
               </div>
+
+              {decisionVerdict && <AiDecisionBadge verdict={decisionVerdict} />}
 
               {!result.urlAccessible && (
                 <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-300 space-y-2">

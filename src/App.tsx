@@ -52,6 +52,7 @@ import {
   testConnection,
 } from './utils/firestoreSync';
 import { getCopy } from './utils/i18n';
+import { buildClipFromCampaignSource } from './utils/postPack';
 import { parseLaunchAction } from './utils/pwa';
 import { findBestSourceForTheme } from './utils/sourceCategories';
 import { clearState, loadState, saveState } from './utils/storage';
@@ -600,6 +601,47 @@ export default function App() {
     setVideoModalOpen(true);
   }
 
+  function handleSaveAndBuildFromMedia(source: SourceItem) {
+    const newClip = buildClipFromCampaignSource({
+      source,
+      publishTimes: state.settings.publishTimes,
+      existingClips: state.clips,
+      uiLanguage: state.settings.uiLanguage,
+      campaignTopics: state.campaignTopics ?? [],
+    });
+
+    setState((prev) => ({
+      ...prev,
+      clips: [newClip, ...prev.clips],
+      logs: [
+        {
+          id: `log-${Date.now()}`,
+          timestamp: nowHHMM(),
+          nodeTitle: 'Check Campaign Rules',
+          level: 'success' as const,
+          message: `Created & saved clip from campaign media: "${newClip.hook}" (${newClip.scheduleSlot} · Review).`,
+        },
+        ...prev.logs,
+      ].slice(0, 60),
+    }));
+
+    notify(
+      state.settings.uiLanguage === 'ar'
+        ? `تم إنشاء وحفظ مقطع جديد من وسائط "${source.title}" في قائمة المراجعة.`
+        : `Created & saved clip from "${source.title}" media (Review queue · ${newClip.scheduleSlot}).`,
+      'success'
+    );
+
+    setVideoModalClip(newClip);
+    setVideoModalSource(source);
+    setVideoModalScript(null);
+    setVideoModalTopic(newClip.topic);
+    setVideoModalMode('video');
+    setVideoAutoAudioOnOpen(true);
+    setVideoAutoBgOnOpen(true);
+    setVideoModalOpen(true);
+  }
+
   function openSlideshowForSource(source: SourceItem) {
     setVideoModalClip(null);
     setVideoModalSource(source);
@@ -984,6 +1026,7 @@ export default function App() {
             onChangeSources={handleChangeSources}
             onFindMomentsForSource={(id) => openMomentFinder(id)}
             onGenerateVideoForSource={openVideoGeneratorForSource}
+            onSaveAndBuildFromMedia={handleSaveAndBuildFromMedia}
             onOpenSlideshowForSource={openSlideshowForSource}
             onNotify={notify}
           />

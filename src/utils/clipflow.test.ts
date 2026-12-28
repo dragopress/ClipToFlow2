@@ -93,11 +93,22 @@ import {
   normalizeContentPackTopic,
 } from './contentPack';
 import {
+  buildClipFromCampaignSource,
   buildClipFromPipelineRun,
   buildPostPackFiles,
   pickNextOpenSlot,
   sanitizeSlug,
 } from './postPack';
+import {
+  cosineSimilarity,
+  DOC_MIME_MAP,
+  formatDecisionVerdict,
+  rankCandidatesByEmbedding,
+  sanitizeCitationUrl,
+  stripDataUrlPrefix,
+  validateDocUpload,
+  validateMediaQueryFile,
+} from './aiHelpers';
 import {
   buildAutoSourceFromLink,
   buildOfflineCampaignInspection,
@@ -2334,6 +2345,168 @@ test('inferVideoFileExtension preserves original container extensions', () => {
   assert.equal(inferVideoFileExtension('clip.MOV'), '.mov');
   assert.equal(inferVideoFileExtension('raw.mkv'), '.mkv');
   assert.equal(inferVideoFileExtension(''), '.webm');
+});
+
+test('cosineSimilarity and rankCandidatesByEmbedding score and sort accurately', () => {
+  assert.equal(Math.round(cosineSimilarity([1, 0], [1, 0]) * 1000), 1000);
+  assert.equal(Math.round(cosineSimilarity([1, 0], [0, 1]) * 1000), 0);
+  assert.equal(cosineSimilarity([], []), 0);
+  assert.equal(cosineSimilarity([1, 2], [1]), 0);
+  assert.equal(cosineSimilarity([0, 0], [1, 2]), 0);
+
+  const ranked = rankCandidatesByEmbedding(
+    [1, 0.2, 0],
+    [
+      { id: 'far', embedding: [0, 0, 1] },
+      { id: 'best', embedding: [1, 0.2, 0] },
+      { id: 'mid', embedding: [0.5, 0.5, 0] },
+    ],
+    2
+  );
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].id, 'best');
+  assert.equal(ranked[0].percent, 100);
+  assert.equal(ranked[1].id, 'mid');
+});
+
+test('validateDocUpload enforces supported Office/PDF types and size limit', () => {
+  const pdf = validateDocUpload('brief.pdf', '', 2048);
+  assert.equal(pdf.ok, true);
+  assert.equal(pdf.mimeType, DOC_MIME_MAP['.pdf']);
+
+  const docx = validateDocUpload('rules.DOCX', '', 4096);
+  assert.equal(docx.ok, true);
+  assert.equal(docx.mimeType, DOC_MIME_MAP['.docx']);
+
+  const xlsx = validateDocUpload('payouts.xlsx', '', 4096);
+  assert.equal(xlsx.ok, true);
+  assert.equal(xlsx.mimeType, DOC_MIME_MAP['.xlsx']);
+
+  const pptx = validateDocUpload('deck.pptx', '', 4096);
+  assert.equal(pptx.ok, true);
+  assert.equal(pptx.mimeType, DOC_MIME_MAP['.pptx']);
+
+  assert.equal(validateDocUpload('notes.txt', 'text/plain', 100).ok, false);
+  assert.equal(validateDocUpload('huge.pdf', 'application/pdf', 20 * 1024 * 1024).ok, false);
+  assert.equal(validateDocUpload('empty.pdf', 'application/pdf', 0).ok, false);
+});
+
+test('validateMediaQueryFile, sanitizeCitationUrl, and stripDataUrlPrefix work safely', () => {
+  assert.equal(validateMediaQueryFile('thumb.jpg', 'image/jpg', 1024).mimeType, 'image/jpeg');
+  assert.equal(validateMediaQueryFile('sample.mp3', 'audio/mp3', 2048).modality, 'audio');
+  assert.equal(validateMediaQueryFile('script.exe', 'application/octet-stream', 512).ok, false);
+
+  assert.equal(sanitizeCitationUrl('https://example.com/news'), 'https://example.com/news');
+  assert.equal(sanitizeCitationUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeCitationUrl('data:text/html,hi'), null);
+
+  assert.equal(stripDataUrlPrefix('data:application/pdf;base64,JVBERi0='), 'JVBERi0=');
+  assert.equal(stripDataUrlPrefix('JVBERi0='), 'JVBERi0=');
+});
+
+test('formatDecisionVerdict computes calibrated badges and tones', () => {
+  const strong = formatDecisionVerdict({
+    repost_permitted: { type: 'noul', noul: 0.94, confidence: 0.94 },
+    recommended_workflow: { type: 'choice', choice: 'use_source_footage', confidence: 0.88 },
+    hook_strength: { type: 'score', score: 3.4, confidence: 0.82 },
+    neutrality_risk: { type: 'score', score: 0.4, confidence: 0.9 },
+  });
+  assert.equal(strong.tone, 'emerald');
+  assert.equal(strong.summaryBadge, 'Strong');
+  assert.equal(strong.workflowLabel, 'Use source footage');
+
+  const flagged = formatDecisionVerdict({
+    repost_permitted: { type: 'noul', noul: 0.15, confidence: 0.85 },
+    neutrality_risk: { type: 'score', score: 3.1, confidence: 0.8 },
+  });
+  assert.equal(flagged.tone, 'red');
+  assert.equal(flagged.summaryBadge, 'Flagged');
+});
+
+test('buildClipFromCampaignSource creates a Review clip with campaign rules, hashtags, linked topic, and open slot', () => {
+  const existing = [
+    {
+      id: 'existing-1',
+      sourceId: 's0',
+      sourceTitle: 'Existing',
+      topic: 'cosmos' as const,
+      timeRange: '00:00-00:30',
+      startSec: 0,
+      endSec: 30,
+      durationSec: 30,
+      hook: 'Existing hook?',
+      caption: 'Existing caption',
+      transcriptSnippet: 'Snippet',
+      scheduleSlot: '12:00',
+      status: 'review' as const,
+      views: 0,
+      comments: 0,
+      likes: 0,
+      hashtags: [],
+      createdAt: '2026-12-20T00:00:00Z',
+    },
+  ];
+
+  const source = {
+    id: 'cr-901',
+    title: 'Whop Creator Challenge — Launch Week',
+    url: 'https://whop.com/discover/creator-challenge',
+    license: 'Official campaign repost permitted',
+    permission: true,
+    status: 'new' as const,
+    category: 'campaign' as const,
+    createdAt: '2026-12-28T00:00:00Z',
+    campaignRules: {
+      title: 'Creator Launch Campaign',
+      url: 'https://whop.com/discover/creator-challenge',
+      platform: 'Whop',
+      permission: true,
+      license: 'Official campaign repost permitted',
+      cpmUsd: 2.5,
+      requiredHashtags: ['#whoppartner', '#launchweek'],
+      bannedContentRules: ['No mocking'],
+      rulesSummary: 'Highlight the key launch moment cleanly.',
+      urlAccessible: true,
+      checkedAt: '2026-12-28T00:00:00Z',
+      checks: [],
+    },
+  };
+
+  const clip = buildClipFromCampaignSource({
+    source,
+    publishTimes: ['12:00', '18:00', '21:00'],
+    existingClips: existing,
+    uiLanguage: 'en',
+    campaignTopics: [
+      {
+        id: 'ct-1',
+        sourceId: 'cr-901',
+        campaignName: 'Creator Launch Campaign',
+        label: 'Creator Launch',
+        labelAr: 'إطلاق الصناع',
+        tag: '#creatorlaunch',
+        createdAt: '2026-12-28T00:00:00Z',
+      },
+    ],
+  });
+
+  assert.equal(clip.sourceId, 'cr-901');
+  assert.equal(clip.status, 'review');
+  assert.equal(clip.topic, 'other');
+  assert.equal(clip.hook, 'Whop Creator Challenge — Launch Week');
+  assert.equal(clip.caption, 'Highlight the key launch moment cleanly.');
+  assert.equal(clip.campaignName, 'Creator Launch Campaign');
+  assert.equal(clip.cpmUsd, 2.5);
+  assert.equal(clip.scheduleSlot, '18:00');
+  assert.equal(clip.customTopicId, 'ct-1');
+  assert.equal(clip.customTopicLabel, 'Creator Launch');
+  assert.equal(clip.customTopicTag, '#creatorlaunch');
+  assert.ok(clip.hashtags.includes('#whoppartner'));
+  assert.ok(clip.hashtags.includes('#launchweek'));
+  assert.ok(clip.hashtags.includes('#creatorlaunch'));
+  assert.equal(clip.startSec, 0);
+  assert.equal(clip.endSec, 30);
+  assert.equal(clip.durationSec, 30);
 });
 
 
