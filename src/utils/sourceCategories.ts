@@ -1,6 +1,7 @@
 import { TOPIC_META } from '../data/defaults';
 import type { CustomTopic, SourceItem, ThemePreference, TopicId } from '../types/clipflow';
 import { detectCoreTopicFromText } from './offlineFallback';
+import { partitionReferenceMaterials } from './referenceMaterials';
 import { isDirectVideoUrl } from './videoLinks';
 
 export type SourceCategory = 'debate' | 'campaign';
@@ -9,6 +10,7 @@ export interface SourceWorkflowDecision {
   category: SourceCategory;
   hasVideo: boolean;
   hasDirectVideoUrl: boolean;
+  hasReferenceMedia: boolean;
   recommendedAction: 'find_moments' | 'generate_video';
   reason: string;
   reasonAr: string;
@@ -67,12 +69,26 @@ export function resolveSourceWorkflowAction(
   const category = classifySourceCategory(source);
   const hasDirectVideo = isDirectVideoUrl(source.url ?? '');
   const hasVideo = hasDirectVideo || linkedClipCount > 0;
+  const refParts = partitionReferenceMaterials(source.campaignRules?.referenceMaterials);
+  const hasReferenceMedia = refParts.directVideos.length > 0 || refParts.directImages.length > 0;
 
   if (category === 'campaign' && !hasVideo) {
+    if (hasReferenceMedia) {
+      return {
+        category,
+        hasVideo: false,
+        hasDirectVideoUrl: false,
+        hasReferenceMedia: true,
+        recommendedAction: 'generate_video',
+        reason: 'Campaign has fetched videos/photos — build video or slideshow from media instead of AI.',
+        reasonAr: 'تتوفر فيديوهات أو صور للحملة — ابنِ الفيديو أو السلايدشو منها بدلاً من AI.',
+      };
+    }
     return {
       category,
       hasVideo: false,
       hasDirectVideoUrl: false,
+      hasReferenceMedia: false,
       recommendedAction: 'generate_video',
       reason: 'Campaign without video — generate a 9:16 video with AI.',
       reasonAr: 'حملة بدون فيديو — ولّد فيديو 9:16 بالذكاء الاصطناعي.',
@@ -84,6 +100,7 @@ export function resolveSourceWorkflowAction(
       category,
       hasVideo: true,
       hasDirectVideoUrl: hasDirectVideo,
+      hasReferenceMedia,
       recommendedAction: 'find_moments',
       reason: 'Debate with video — use available video to find moments.',
       reasonAr: 'نقاش مع فيديو متاح — استخرج أفضل اللحظات منه.',
@@ -95,6 +112,7 @@ export function resolveSourceWorkflowAction(
       category,
       hasVideo: true,
       hasDirectVideoUrl: hasDirectVideo,
+      hasReferenceMedia,
       recommendedAction: 'find_moments',
       reason: 'Campaign with video — find moments from available video.',
       reasonAr: 'حملة مع فيديو متاح — استخرج أفضل اللحظات منه.',
@@ -105,9 +123,14 @@ export function resolveSourceWorkflowAction(
     category,
     hasVideo: false,
     hasDirectVideoUrl: false,
+    hasReferenceMedia,
     recommendedAction: 'find_moments',
-    reason: 'Debate — add a video link or transcript to find moments (or generate with AI).',
-    reasonAr: 'نقاش — أضف رابط فيديو أو نصاً لاستخراج اللحظات (أو ولّد فيديو AI).',
+    reason: hasReferenceMedia
+      ? 'Debate has fetched media — open Video/Slideshow studio to build from media instead of AI.'
+      : 'Debate — add a video link or transcript to find moments (or generate with AI).',
+    reasonAr: hasReferenceMedia
+      ? 'تتوفر وسائط لهذا النقاش — ابنِ الفيديو أو السلايدشو منها بدلاً من AI.'
+      : 'نقاش — أضف رابط فيديو أو نصاً لاستخراج اللحظات (أو ولّد فيديو AI).',
   };
 }
 

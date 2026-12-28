@@ -66,7 +66,9 @@ export function drawSlideToCanvas(
   theme: SlideshowTheme,
   width: number,
   height: number,
-  alpha = 1
+  alpha = 1,
+  bgImage?: HTMLImageElement | null,
+  bgDim = 0.55
 ) {
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -76,6 +78,7 @@ export function drawSlideToCanvas(
   const scale = width / 1080;
   const padX = 88 * scale;
   const contentW = width - padX * 2;
+  const hasBgImage = Boolean(bgImage && bgImage.complete && bgImage.naturalWidth > 0 && bgImage.naturalHeight > 0);
 
   // Background gradient
   const grad = ctx.createLinearGradient(0, 0, width * 0.4, height);
@@ -83,6 +86,24 @@ export function drawSlideToCanvas(
   grad.addColorStop(1, theme.bgBottom);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
+
+  // Optional campaign reference image (full-bleed object-cover + contrast scrim)
+  if (hasBgImage && bgImage) {
+    const coverScale = Math.max(width / bgImage.naturalWidth, height / bgImage.naturalHeight);
+    const drawW = bgImage.naturalWidth * coverScale;
+    const drawH = bgImage.naturalHeight * coverScale;
+    const drawX = (width - drawW) / 2;
+    const drawY = (height - drawH) / 2;
+    ctx.drawImage(bgImage, drawX, drawY, drawW, drawH);
+
+    const clampedDim = Math.max(0.2, Math.min(0.85, bgDim));
+    const scrim = ctx.createLinearGradient(0, 0, 0, height);
+    scrim.addColorStop(0, `rgba(10, 12, 16, ${(clampedDim * 0.9).toFixed(2)})`);
+    scrim.addColorStop(0.5, `rgba(10, 12, 16, ${clampedDim.toFixed(2)})`);
+    scrim.addColorStop(1, `rgba(10, 12, 16, ${(Math.min(0.92, clampedDim * 1.15)).toFixed(2)})`);
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, 0, width, height);
+  }
 
   // Subtle decorative glow orb tied to slide index for visual rhythm across carousel
   const orbX = index % 2 === 0 ? width * 0.85 : width * 0.15;
@@ -94,7 +115,7 @@ export function drawSlideToCanvas(
   ctx.fillRect(0, 0, width, height);
 
   // Subtle vertical editorial rule lines
-  ctx.strokeStyle = theme.border;
+  ctx.strokeStyle = hasBgImage ? 'rgba(255,255,255,0.22)' : theme.border;
   ctx.lineWidth = Math.max(1, 1.5 * scale);
   ctx.strokeRect(42 * scale, 42 * scale, width - 84 * scale, height - 84 * scale);
 
@@ -106,7 +127,7 @@ export function drawSlideToCanvas(
   const segH = 8 * scale;
   for (let i = 0; i < segCount; i += 1) {
     drawRoundedRect(ctx, padX + i * (segW + segGap), segY, segW, segH, 4 * scale);
-    ctx.fillStyle = i <= index ? theme.accent : theme.border;
+    ctx.fillStyle = i <= index ? theme.accent : hasBgImage ? 'rgba(255,255,255,0.25)' : theme.border;
     ctx.fill();
   }
 
@@ -114,7 +135,7 @@ export function drawSlideToCanvas(
   ctx.direction = 'ltr';
   ctx.textBaseline = 'middle';
   ctx.font = `700 ${Math.round(28 * scale)}px "Inter", system-ui, sans-serif`;
-  ctx.fillStyle = theme.muted;
+  ctx.fillStyle = hasBgImage ? 'rgba(255,255,255,0.82)' : theme.muted;
   ctx.textAlign = 'left';
   ctx.fillText(
     `${String(index + 1).padStart(2, '0')} / ${String(segCount).padStart(2, '0')}`,
@@ -129,8 +150,16 @@ export function drawSlideToCanvas(
   const cardY = 260 * scale;
   const cardH = height - 520 * scale;
   drawRoundedRect(ctx, padX, cardY, contentW, cardH, 38 * scale);
-  ctx.fillStyle = theme.surface;
-  ctx.fill();
+  if (hasBgImage) {
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.88;
+    ctx.fillStyle = theme.surface;
+    ctx.fill();
+    ctx.restore();
+  } else {
+    ctx.fillStyle = theme.surface;
+    ctx.fill();
+  }
   ctx.strokeStyle = theme.border;
   ctx.lineWidth = Math.max(1, 2 * scale);
   ctx.stroke();
@@ -232,11 +261,25 @@ export function drawSlideToCanvas(
   ctx.restore();
 }
 
+function resolveSlideBgImage(
+  slide: SlideshowSlide,
+  fallbackBg?: HTMLImageElement | null,
+  bgImagesByUrl?: Record<string, HTMLImageElement | null>
+): HTMLImageElement | null {
+  if (slide.imageUrl && bgImagesByUrl && bgImagesByUrl[slide.imageUrl]) {
+    return bgImagesByUrl[slide.imageUrl] ?? null;
+  }
+  return fallbackBg ?? null;
+}
+
 export async function renderSlideToPngBlob(
   slide: SlideshowSlide,
   index: number,
   total: number,
-  deck: SlideshowDeck
+  deck: SlideshowDeck,
+  bgImage?: HTMLImageElement | null,
+  bgDim = 0.55,
+  bgImagesByUrl?: Record<string, HTMLImageElement | null>
 ): Promise<Blob> {
   const canvas = document.createElement('canvas');
   canvas.width = 1080;
@@ -244,7 +287,8 @@ export async function renderSlideToPngBlob(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
   const theme = SLIDESHOW_THEMES[deck.themeId] ?? SLIDESHOW_THEMES.midnight;
-  drawSlideToCanvas(ctx, slide, index, total, deck.title, theme, 1080, 1920);
+  const slideBg = resolveSlideBgImage(slide, bgImage, bgImagesByUrl);
+  drawSlideToCanvas(ctx, slide, index, total, deck.title, theme, 1080, 1920, 1, slideBg, bgDim);
   return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
       (blob) => {
@@ -267,10 +311,23 @@ function safeFileSlug(raw: string): string {
   );
 }
 
-export async function exportSlideshowZip(deck: SlideshowDeck): Promise<string> {
+export async function exportSlideshowZip(
+  deck: SlideshowDeck,
+  bgImage?: HTMLImageElement | null,
+  bgDim = 0.55,
+  bgImagesByUrl?: Record<string, HTMLImageElement | null>
+): Promise<string> {
   const zip = new JSZip();
   for (let i = 0; i < deck.slides.length; i += 1) {
-    const png = await renderSlideToPngBlob(deck.slides[i], i, deck.slides.length, deck);
+    const png = await renderSlideToPngBlob(
+      deck.slides[i],
+      i,
+      deck.slides.length,
+      deck,
+      bgImage,
+      bgDim,
+      bgImagesByUrl
+    );
     zip.file(`slide-${String(i + 1).padStart(2, '0')}.png`, png);
   }
   zip.file(
@@ -287,7 +344,10 @@ export async function exportSlideshowZip(deck: SlideshowDeck): Promise<string> {
 
 export async function renderSlideshowToWebmBlob(
   deck: SlideshowDeck,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  bgImage?: HTMLImageElement | null,
+  bgDim = 0.55,
+  bgImagesByUrl?: Record<string, HTMLImageElement | null>
 ): Promise<Blob> {
   if (typeof MediaRecorder === 'undefined') {
     throw new Error('WebM recording is not supported in this browser.');
@@ -356,7 +416,9 @@ export async function renderSlideshowToWebmBlob(
         theme,
         width,
         height,
-        1
+        1,
+        resolveSlideBgImage(entry.slide, bgImage, bgImagesByUrl),
+        bgDim
       );
 
       // Smooth crossfade into the next slide
@@ -373,7 +435,9 @@ export async function renderSlideshowToWebmBlob(
           theme,
           width,
           height,
-          progress
+          progress,
+          resolveSlideBgImage(nextEntry.slide, bgImage, bgImagesByUrl),
+          bgDim
         );
       }
 

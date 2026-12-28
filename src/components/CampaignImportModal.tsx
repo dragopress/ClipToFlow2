@@ -9,12 +9,23 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { CampaignInspection, SourceItem } from '../types/clipflow';
+import type {
+  CampaignInspection,
+  CampaignReferenceMaterial,
+  SourceItem,
+} from '../types/clipflow';
 import {
   buildOfflineCampaignInspection,
   deriveCampaignTopicsFromSource,
 } from '../utils/campaignTopics';
 import { isQuotaOrUnavailableError } from '../utils/offlineFallback';
+import {
+  mergeReferenceMaterials,
+  partitionReferenceMaterials,
+  sanitizeReferenceMaterials,
+} from '../utils/referenceMaterials';
+import { ReferenceMaterialsList } from './ReferenceMaterialsList';
+import { SocialLoginButtons } from './SocialLoginButtons';
 
 interface CampaignImportModalProps {
   initialSource?: SourceItem | null;
@@ -76,6 +87,17 @@ export function CampaignImportModal({
         const errMsg = payload.error || `Failed to inspect campaign (HTTP ${response.status}).`;
         if (isQuotaOrUnavailableError(response.status, errMsg)) {
           const offlineInspection = buildOfflineCampaignInspection(cleanUrl, rulesText);
+          const serverRefs = Array.isArray(payload.referenceMaterials)
+            ? sanitizeReferenceMaterials(payload.referenceMaterials, cleanUrl)
+            : [];
+          const mergedRefs = mergeReferenceMaterials(
+            serverRefs,
+            offlineInspection.referenceMaterials,
+            initialSource?.campaignRules?.referenceMaterials
+          );
+          if (mergedRefs.length > 0) {
+            offlineInspection.referenceMaterials = mergedRefs;
+          }
           setResult(offlineInspection);
           setEditableTitle(offlineInspection.title);
           setEditableLicense(offlineInspection.license);
@@ -90,6 +112,14 @@ export function CampaignImportModal({
         }
         throw new Error(errMsg);
       }
+
+      const incomingRefs = Array.isArray(payload.referenceMaterials)
+        ? sanitizeReferenceMaterials(payload.referenceMaterials, cleanUrl)
+        : [];
+      const mergedRefs = mergeReferenceMaterials(
+        incomingRefs,
+        initialSource?.campaignRules?.referenceMaterials
+      );
 
       const inspection: CampaignInspection = {
         title: String(payload.title || 'Campaign source'),
@@ -116,6 +146,7 @@ export function CampaignImportModal({
               .filter((t): t is { label: string; labelAr?: string; tag?: string } => Boolean(t && typeof t.label === 'string'))
               .slice(0, 4)
           : undefined,
+        ...(mergedRefs.length > 0 ? { referenceMaterials: mergedRefs } : {}),
       };
 
       const previewSource: SourceItem = {
@@ -199,6 +230,27 @@ export function CampaignImportModal({
     onClose();
   }
 
+  function handleAddReference(item: CampaignReferenceMaterial) {
+    setResult((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        referenceMaterials: mergeReferenceMaterials(prev.referenceMaterials, [item]),
+      };
+    });
+  }
+
+  function handleRemoveReference(refUrl: string) {
+    setResult((prev) => {
+      if (!prev) return prev;
+      const next = (prev.referenceMaterials ?? []).filter((r) => r.url !== refUrl);
+      return {
+        ...prev,
+        referenceMaterials: next,
+      };
+    });
+  }
+
   function handleCommitAndGenerateVideo() {
     const source = buildCommittedSource();
     if (!source) return;
@@ -226,7 +278,7 @@ export function CampaignImportModal({
               {initialSource ? 'Check Campaign Rules' : 'Import Campaign Link'}
             </h2>
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              Auto-fills title, license, CPM, hashtags & checks repost rules before adding to Sources.
+              Auto-fills title, license, CPM, hashtags, reference docs/videos/images & checks repost rules.
             </p>
           </div>
           <button
@@ -333,8 +385,11 @@ export function CampaignImportModal({
               </div>
 
               {!result.urlAccessible && (
-                <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
-                  This page could not be read directly (it may require login). Paste the campaign rules above and click <strong>Fetch &amp; Check Rules</strong> again to verify permission.
+                <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-300 space-y-2">
+                  <p>
+                    This page could not be read directly (it may require login). Sign in with your account below or paste the campaign rules above and click <strong>Fetch &amp; Check Rules</strong> again to verify permission.
+                  </p>
+                  <SocialLoginButtons onNotify={onNotify} />
                 </div>
               )}
 
@@ -440,6 +495,12 @@ export function CampaignImportModal({
                 </div>
               )}
 
+              <ReferenceMaterialsList
+                items={result.referenceMaterials ?? []}
+                onAdd={handleAddReference}
+                onRemove={handleRemoveReference}
+              />
+
               {result.bannedContentRules.length > 0 && (
                 <div className="text-xs text-neutral-600 dark:text-neutral-400">
                   <span className="font-semibold text-neutral-800 dark:text-neutral-200">
@@ -461,16 +522,20 @@ export function CampaignImportModal({
                 </label>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {editablePermission && onOpenVideoGenerator && (
-                    <button
-                      type="button"
-                      onClick={handleCommitAndGenerateVideo}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] text-white text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer"
-                    >
-                      <Film className="w-3.5 h-3.5" aria-hidden="true" />
-                      Save &amp; Generate AI Video
-                    </button>
-                  )}
+                  {editablePermission && onOpenVideoGenerator && (() => {
+                    const parts = partitionReferenceMaterials(result.referenceMaterials);
+                    const hasMedia = parts.directVideos.length > 0 || parts.directImages.length > 0;
+                    return (
+                      <button
+                        type="button"
+                        onClick={handleCommitAndGenerateVideo}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] text-white text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer"
+                      >
+                        <Film className="w-3.5 h-3.5" aria-hidden="true" />
+                        {hasMedia ? 'Save & Build from Media' : 'Save & Generate AI Video'}
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={handleCommitSource}

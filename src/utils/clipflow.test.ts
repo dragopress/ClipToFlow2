@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyNeutralReplacements,
   buildCampaignVideoBrief,
+  checkDuplicateHook,
   checkNeutrality,
   chunkCaptions,
   computeAutoLayoutNodes,
@@ -17,6 +18,7 @@ import {
   generateSrt,
   getSubmissionCountdown,
   migrateNodesWithTopicFinder,
+  migratePipelineNodes,
   pickNextPermittedSource,
   validateHook,
 } from './clipflow';
@@ -29,7 +31,32 @@ import {
   evaluateClipAgainstCampaignRules,
   validatePublicCampaignUrl,
 } from './campaign';
-import { buildDefaultScriptFromClip, computeWaveformPeaks } from './videoRenderer';
+import {
+  buildReferenceDownloadUrl,
+  buildReferenceProxyUrl,
+  classifyReferenceMaterialUrl,
+  extractReferenceMaterialsFromHtml,
+  extractReferenceMaterialsFromText,
+  isDirectRenderableImageUrl,
+  isDirectRenderableVideoUrl,
+  isDownloadableReferenceUrl,
+  isSourceFootageRequired,
+  mergeReferenceMaterials,
+  partitionReferenceMaterials,
+  resolveDirectDownloadUrl,
+  resolveEffectiveReferenceKind,
+  sanitizeDownloadFilename,
+  sanitizeReferenceMaterials,
+} from './referenceMaterials';
+import {
+  buildDefaultScriptFromClip,
+  computeWaveformPeaks,
+  inferVideoFileExtension,
+  pickSceneMediaIndex,
+  resolveVideoExportDimensions,
+  shouldUseStoryboardScenes,
+} from './videoRenderer';
+import { buildMediaFirstSlideshowDeck } from './slideshow';
 import {
   buildAutoBriefForTopic,
   draftOfflineHooks,
@@ -54,8 +81,10 @@ import {
 } from './topicAutomation';
 import {
   sanitizeFirestoreId,
+  stripUndefinedDeep,
   toFirestoreClip,
   toFirestoreSettings,
+  toFirestoreSource,
 } from './firestoreSync';
 import {
   buildScriptFromContentPack,
@@ -123,7 +152,9 @@ import {
   buildAiWorkspacePrompt,
   buildFastLinkHref,
   buildMcpConfigSnippet,
+  buildQuickSharePayload,
   normalizeSafeExternalUrl,
+  QUICK_SHARE_PLATFORMS,
   SOCIAL_PLATFORMS,
 } from './fastLinks';
 import {
@@ -276,21 +307,35 @@ test('generateSrt, generateAss, and generateMakeClipJobJson emit valid outputs',
   assert.equal(job.resolution, '1080x1920');
 });
 
-test('exportN8nWorkflow and exportWindmillFlow match all 12 visual pipeline nodes including topic_finder', () => {
+test('exportN8nWorkflow and exportWindmillFlow match all 18 visual pipeline nodes including new gates', () => {
   const nodes = createDefaultNodes();
-  assert.equal(nodes.length, 12);
+  assert.equal(nodes.length, 18);
   assert.equal(nodes.find((n) => n.order === 4)?.kind, 'topic_finder');
+  assert.equal(nodes.find((n) => n.order === 7)?.kind, 'duplicate_check');
+  assert.equal(nodes.find((n) => n.order === 11)?.kind, 'campaign_check');
+  assert.equal(nodes.find((n) => n.order === 12)?.kind, 'approval_gate');
+  assert.equal(nodes.find((n) => n.order === 14)?.kind, 'cross_publish');
+  assert.equal(nodes.find((n) => n.order === 15)?.kind, 'submission_tracker');
+  assert.equal(nodes.find((n) => n.order === 18)?.kind, 'error_handler');
 
   const n8n = exportN8nWorkflow(nodes, DEFAULT_SETTINGS);
-  assert.equal(n8n.nodes.length, 12);
-  assert.equal(Object.keys(n8n.connections).length, 11);
+  assert.equal(n8n.nodes.length, 18);
+  assert.equal(Object.keys(n8n.connections).length, 17);
   assert.ok(n8n.nodes.some((n) => n.name === '4. Auto topic finder' && n.type === 'n8n-nodes-base.code'));
+  assert.ok(n8n.nodes.some((n) => n.name === '12. Human approval gate' && n.type === 'n8n-nodes-base.wait'));
+  assert.ok(n8n.nodes.some((n) => n.name === '14. TikTok & YouTube Shorts' && n.type === 'n8n-nodes-base.httpRequest'));
+  assert.equal(n8n.settings.errorFallbackToReview, true);
+
+  const publishExport = n8n.nodes.find((n) => n.id === 'node-9') as { retryOnFail?: boolean };
+  assert.equal(publishExport.retryOnFail, true);
 
   const wm = exportWindmillFlow(nodes, DEFAULT_SETTINGS);
   assert.equal(wm.path, 'f/clipflow/produce');
   assert.equal(wm.value.concurrent_limit, 1);
-  assert.equal(wm.value.modules.length, 12);
+  assert.equal(wm.value.modules.length, 18);
   assert.ok(wm.value.modules.some((m) => m.summary === '4. Auto topic finder'));
+  const approvalMod = wm.value.modules.find((m) => m.id === 'node_approval_gate') as { suspend?: { required_events: number } };
+  assert.equal(approvalMod.suspend?.required_events, 1);
 });
 
 test('parseTranscript handles SRT, WebVTT, timestamped TXT, and plain text fallback', () => {
@@ -894,8 +939,17 @@ test('visualBgGenerator produces transcript-driven 9:16 background plans and saf
 });
 
 test('migrateNodesWithTopicFinder upgrades legacy 11-node pipelines idempotently and buildCampaignVideoBrief formats campaign briefs', () => {
+  const excludedKinds = new Set([
+    'topic_finder',
+    'duplicate_check',
+    'campaign_check',
+    'approval_gate',
+    'cross_publish',
+    'submission_tracker',
+    'error_handler',
+  ]);
   const legacy11 = createDefaultNodes()
-    .filter((n) => n.kind !== 'topic_finder')
+    .filter((n) => !excludedKinds.has(n.kind))
     .map((n, idx) => ({ ...n, order: idx + 1 }));
   assert.equal(legacy11.length, 11);
 
@@ -1267,7 +1321,33 @@ test('sourceCategories auto-classifies debates vs campaigns, routes actions, and
   assert.equal(classifySourceCategory(campaignNoVideo), 'campaign');
   const campGen = resolveSourceWorkflowAction(campaignNoVideo, 0);
   assert.equal(campGen.hasVideo, false);
+  assert.equal(campGen.hasReferenceMedia, false);
   assert.equal(campGen.recommendedAction, 'generate_video');
+
+  // Campaign with fetched reference images/videos flags hasReferenceMedia so UI builds from media instead of AI
+  const campaignWithRefMedia = {
+    ...campaignNoVideo,
+    id: 'cr-101-media',
+    campaignRules: {
+      title: 'AI Safety Rewards',
+      url: 'https://contentrewards.com/campaigns/ai-safety',
+      license: 'Content Rewards — Repost permitted',
+      permission: true,
+      requiredHashtags: [],
+      bannedContentRules: [],
+      rulesSummary: 'Use official campaign photos.',
+      urlAccessible: true,
+      checkedAt: '2026-12-23T10:00:00Z',
+      checks: [],
+      referenceMaterials: [
+        { url: 'https://cdn.example.com/keynote.jpg', kind: 'image' as const, title: 'Keynote Photo' },
+      ],
+    },
+  };
+  const campMediaAction = resolveSourceWorkflowAction(campaignWithRefMedia, 0);
+  assert.equal(campMediaAction.hasReferenceMedia, true);
+  assert.equal(campMediaAction.recommendedAction, 'generate_video');
+  assert.ok(/media instead of AI/i.test(campMediaAction.reason));
 
   // Campaign with direct video URL or linked clips routes to find_moments
   const campaignWithVideo = {
@@ -1745,4 +1825,518 @@ test('firestoreSync helpers sanitize IDs, strip undefined fields, clamp bounds, 
   assert.equal(clipPayload.views, 0);
   assert.equal(clipPayload.durationSec, 3600);
   assert.equal('permalink' in clipPayload, false);
+
+  const sourcePayload = toFirestoreSource('user_123', {
+    id: 'cr-696777',
+    title: 'Campaign Test',
+    url: 'https://contentrewards.com/campaigns/test',
+    license: 'Permitted',
+    permission: true,
+    status: 'new',
+    category: 'campaign',
+    createdAt: '2026-12-27T07:50:00Z',
+    campaignRules: {
+      title: 'Campaign Test',
+      url: 'https://contentrewards.com/campaigns/test',
+      license: 'Permitted',
+      permission: true,
+      cpmUsd: undefined,
+      submissionWindowMin: undefined,
+      requiredHashtags: ['#test'],
+      bannedContentRules: [],
+      rulesSummary: 'Summary',
+      urlAccessible: true,
+      checkedAt: '2026-12-27T07:50:00Z',
+      checks: [{ label: 'Repost', status: 'pass', detail: 'OK' }],
+      suggestedTopics: [{ label: 'Topic A', labelAr: undefined, tag: '#topic_a' }],
+      referenceMaterials: [{ url: 'https://example.com/brief.pdf', kind: 'doc', title: 'Brief', source: undefined }],
+    },
+  });
+  const rules = sourcePayload.campaignRules as Record<string, unknown>;
+  assert.equal('submissionWindowMin' in rules, false);
+  assert.equal('cpmUsd' in rules, false);
+  const topics = rules.suggestedTopics as Array<Record<string, unknown>>;
+  assert.equal('labelAr' in topics[0], false);
+  const refs = rules.referenceMaterials as Array<Record<string, unknown>>;
+  assert.equal('source' in refs[0], false);
+  assert.deepEqual(stripUndefinedDeep({ a: 1, b: undefined, c: [1, undefined, { d: undefined, e: 'ok' }] }), {
+    a: 1,
+    c: [1, { e: 'ok' }],
+  });
 });
+
+test('buildQuickSharePayload formats safe URLs and platform-ready captions for TikTok, Instagram, and YouTube', () => {
+  assert.deepEqual(
+    QUICK_SHARE_PLATFORMS.map((p) => p.id),
+    ['tiktok', 'instagram', 'youtube']
+  );
+
+  const sample = {
+    hook: 'Can science explain where the universe came from?',
+    caption: 'Two respectful views in 34 seconds. Do you agree?',
+    hashtags: ['#topic_cosmos', 'debate'],
+    permalink: 'https://www.instagram.com/reel/abc123/',
+  };
+
+  const tt = buildQuickSharePayload(sample, 'tiktok');
+  assert.equal(tt.url, 'https://www.tiktok.com/tiktokstudio/upload');
+  assert.ok(tt.copyText.includes('#topic_cosmos #debate'));
+  assert.ok(!tt.copyText.includes('#Shorts'));
+  assert.ok(tt.shareText.includes('https://www.instagram.com/reel/abc123/'));
+
+  const ig = buildQuickSharePayload(sample, 'instagram', '@clipflowma');
+  assert.equal(ig.url, 'https://www.instagram.com/clipflowma');
+
+  const unsafeIg = buildQuickSharePayload(sample, 'instagram', 'javascript:alert(1)');
+  assert.equal(unsafeIg.url, 'https://www.instagram.com/');
+
+  const yt = buildQuickSharePayload(sample, 'youtube');
+  assert.equal(yt.url, 'https://studio.youtube.com/');
+  assert.ok(yt.copyText.includes('#Shorts'));
+});
+
+test('checkDuplicateHook catches exact/similar hooks, allows unique hooks, and respects ignoreRejected', () => {
+  const exact = checkDuplicateHook('Can science explain where the universe came from?', DEFAULT_CLIPS, 0.8, true);
+  assert.equal(exact.isDuplicate, true);
+  assert.equal(exact.similarity, 1);
+  assert.equal(exact.matchedClipId, 'clip-001');
+
+  const near = checkDuplicateHook('Can science explain where the universe came from today?', DEFAULT_CLIPS, 0.8, true);
+  assert.equal(near.isDuplicate, true);
+  assert.ok(near.similarity >= 0.8);
+
+  const unique = checkDuplicateHook('How do different societies teach critical thinking in schools?', DEFAULT_CLIPS, 0.8, true);
+  assert.equal(unique.isDuplicate, false);
+  assert.ok(unique.similarity < 0.8);
+
+  const rejectedClips = [
+    { ...DEFAULT_CLIPS[0], id: 'rej-1', status: 'rejected' as const, hook: 'Why do humans debate free will?' },
+  ];
+  assert.equal(checkDuplicateHook('Why do humans debate free will?', rejectedClips, 0.8, true).isDuplicate, false);
+  assert.equal(checkDuplicateHook('Why do humans debate free will?', rejectedClips, 0.8, false).isDuplicate, true);
+});
+
+test('migratePipelineNodes upgrades legacy 11/12-node arrays to 18 nodes idempotently and preserves custom config', () => {
+  const excludedKinds = new Set([
+    'topic_finder',
+    'duplicate_check',
+    'campaign_check',
+    'approval_gate',
+    'cross_publish',
+    'submission_tracker',
+    'error_handler',
+  ]);
+  const legacy11 = createDefaultNodes()
+    .filter((n) => !excludedKinds.has(n.kind))
+    .map((n, idx) =>
+      n.kind === 'hook'
+        ? { ...n, order: idx + 1, config: { ...n.config, sample_hook: 'Custom preserved hook?' } }
+        : { ...n, order: idx + 1 }
+    );
+  assert.equal(legacy11.length, 11);
+
+  const upgraded = migratePipelineNodes(legacy11);
+  assert.equal(upgraded.length, 18);
+  assert.equal(upgraded.find((n) => n.kind === 'hook')?.config.sample_hook, 'Custom preserved hook?');
+  assert.equal(upgraded.find((n) => n.kind === 'topic_finder')?.order, 4);
+  assert.equal(upgraded.find((n) => n.kind === 'duplicate_check')?.order, 7);
+  assert.equal(upgraded.find((n) => n.kind === 'campaign_check')?.order, 11);
+  assert.equal(upgraded.find((n) => n.kind === 'approval_gate')?.order, 12);
+  assert.equal(upgraded.find((n) => n.kind === 'cross_publish')?.order, 14);
+  assert.equal(upgraded.find((n) => n.kind === 'submission_tracker')?.order, 15);
+  assert.equal(upgraded.find((n) => n.kind === 'error_handler')?.order, 18);
+
+  const secondPass = migratePipelineNodes(upgraded);
+  assert.equal(secondPass.length, 18);
+});
+
+test('referenceMaterials extracts, classifies, filters unsafe URLs, and merges docs, videos, and images', () => {
+  assert.equal(classifyReferenceMaterialUrl('https://docs.google.com/document/d/abc123/edit'), 'doc');
+  assert.equal(classifyReferenceMaterialUrl('https://example.com/assets/brand-kit.pdf'), 'doc');
+  assert.equal(classifyReferenceMaterialUrl('https://drive.google.com/drive/folders/raw123', 'Raw video clips'), 'video');
+  assert.equal(classifyReferenceMaterialUrl('https://www.youtube.com/watch?v=xyz123'), 'video');
+  assert.equal(classifyReferenceMaterialUrl('https://cdn.example.com/logo.png'), 'image');
+  assert.equal(classifyReferenceMaterialUrl('javascript:alert(1)'), null);
+  assert.equal(classifyReferenceMaterialUrl('http://127.0.0.1/secret.pdf'), null);
+  assert.equal(classifyReferenceMaterialUrl('https://example.com/login'), null);
+
+  const html = `
+    <html>
+      <head>
+        <meta property="og:image" content="https://cdn.example.com/campaign-cover.jpg" />
+        <meta property="og:video" content="/videos/intro.mp4" />
+      </head>
+      <body>
+        <a href="https://docs.google.com/document/d/brief123/edit"><b>Campaign Brief Doc</b></a>
+        <a href="https://www.youtube.com/watch?v=footage999">Source Podcast Episode</a>
+        <a href="https://example.com/login">Sign in</a>
+        <a href="javascript:alert(1)">Bad link</a>
+        <img src="https://cdn.example.com/brand-logo.png" alt="Brand Logo Pack" width="400" height="400" />
+        <img src="https://cdn.example.com/favicon-16x16.png" alt="icon" width="16" height="16" />
+        <img src="data:image/png;base64,AAAA" alt="inline" />
+      </body>
+    </html>
+  `;
+  const fromHtml = extractReferenceMaterialsFromHtml(html, 'https://contentrewards.com/campaigns/debate-s2');
+  assert.ok(fromHtml.some((r) => r.kind === 'doc' && r.title === 'Campaign Brief Doc'));
+  assert.ok(fromHtml.some((r) => r.kind === 'video' && r.url === 'https://contentrewards.com/videos/intro.mp4'));
+  assert.ok(fromHtml.some((r) => r.kind === 'video' && r.url.includes('youtube.com/watch?v=footage999')));
+  assert.ok(fromHtml.some((r) => r.kind === 'image' && r.title === 'Brand Logo Pack'));
+  assert.ok(fromHtml.every((r) => !r.url.includes('login') && !r.url.includes('favicon') && !r.url.startsWith('data:')));
+
+  const rulesText = `
+    Campaign: Creator Debate S2
+    Reposting permitted. $2.00 CPM. Submit within 30 minutes.
+    Brand Guidelines: https://notion.so/creator/Brand-Guidelines-123
+    Raw Footage: https://drive.google.com/drive/folders/footage123,
+    Overlay PNG: https://cdn.example.com/overlay.png)
+  `;
+  const fromText = extractReferenceMaterialsFromText(rulesText, 'https://contentrewards.com/campaigns/debate-s2');
+  assert.equal(fromText.filter((r) => r.kind === 'doc').length, 1);
+  assert.equal(fromText.filter((r) => r.kind === 'video').length, 1);
+  assert.equal(fromText.filter((r) => r.kind === 'image').length, 1);
+  assert.ok(fromText.find((r) => r.kind === 'image')?.url.endsWith('/overlay.png'));
+
+  const merged = mergeReferenceMaterials(
+    [{ url: 'https://docs.google.com/document/d/brief123/edit', kind: 'doc', title: 'docs.google.com (Document)' }],
+    fromHtml
+  );
+  const matchingDocs = merged.filter((r) => r.url.includes('brief123'));
+  assert.equal(matchingDocs.length, 1);
+  assert.equal(matchingDocs[0].title, 'Campaign Brief Doc');
+
+  const safeOnly = sanitizeReferenceMaterials([
+    { url: 'http://169.254.169.254/latest/meta-data/', kind: 'doc', title: 'Metadata' },
+    { url: 'https://example.com/guide.pdf', kind: 'doc', title: 'Guide PDF' },
+  ]);
+  assert.equal(safeOnly.length, 1);
+  assert.equal(safeOnly[0].title, 'Guide PDF');
+
+  const offline = buildOfflineCampaignInspection('https://contentrewards.com/campaigns/debate-s2', rulesText);
+  assert.equal(offline.referenceMaterials?.length, 3);
+  assert.ok(offline.checks.some((c) => c.label === 'Reference materials' && c.status === 'pass'));
+});
+
+test('referenceMaterials media helpers filter unsafe/SVG assets, partition direct media, and enrich campaign briefs', () => {
+  assert.equal(isDirectRenderableImageUrl('https://cdn.example.com/cover.jpg'), true);
+  assert.equal(isDirectRenderableImageUrl('https://cdn.example.com/overlay.webp?w=1080'), true);
+  assert.equal(isDirectRenderableImageUrl('https://cdn.example.com/logo.svg'), false);
+  assert.equal(isDirectRenderableImageUrl('javascript:alert(1)'), false);
+  assert.equal(isDirectRenderableImageUrl('http://127.0.0.1/internal.png'), false);
+
+  assert.equal(isDirectRenderableVideoUrl('https://cdn.example.com/raw-clip.mp4'), true);
+  assert.equal(isDirectRenderableVideoUrl('https://cdn.example.com/broll.webm?v=2'), true);
+  assert.equal(isDirectRenderableVideoUrl('https://www.youtube.com/watch?v=abc123'), false);
+  assert.equal(isDirectRenderableVideoUrl('http://169.254.169.254/clip.mp4'), false);
+
+  const partitioned = partitionReferenceMaterials([
+    { url: 'https://docs.google.com/document/d/abc/edit', kind: 'doc', title: 'Brand Guidelines' },
+    { url: 'https://cdn.example.com/broll.mp4', kind: 'video', title: 'Raw B-roll' },
+    { url: 'https://www.youtube.com/watch?v=xyz', kind: 'video', title: 'Podcast Episode' },
+    { url: 'https://cdn.example.com/cover.png', kind: 'image', title: 'Cover Art' },
+    { url: 'https://cdn.example.com/vector.svg', kind: 'image', title: 'SVG Logo' },
+    { url: 'http://127.0.0.1/secret.png', kind: 'image', title: 'Blocked Local' },
+  ]);
+  assert.equal(partitioned.docs.length, 1);
+  assert.equal(partitioned.videos.length, 2);
+  assert.equal(partitioned.directVideos.length, 1);
+  assert.equal(partitioned.directVideos[0].title, 'Raw B-roll');
+  assert.equal(partitioned.images.length, 2);
+  assert.equal(partitioned.directImages.length, 1);
+  assert.equal(partitioned.directImages[0].title, 'Cover Art');
+
+  const proxyUrl = buildReferenceProxyUrl('https://cdn.example.com/cover.png?a=1&b=2');
+  assert.equal(
+    proxyUrl,
+    '/api/proxy-reference-media?url=https%3A%2F%2Fcdn.example.com%2Fcover.png%3Fa%3D1%26b%3D2'
+  );
+
+  const brief = buildCampaignVideoBrief({
+    id: 'cr-ref-1',
+    title: 'Creator Debate S2',
+    url: 'https://contentrewards.com/campaigns/debate-s2',
+    license: 'Permitted',
+    permission: true,
+    status: 'new',
+    createdAt: '2026-12-22T00:00:00Z',
+    campaignRules: {
+      title: 'Creator Debate S2',
+      url: 'https://contentrewards.com/campaigns/debate-s2',
+      license: 'Permitted',
+      permission: true,
+      requiredHashtags: ['#DebateS2'],
+      bannedContentRules: [],
+      rulesSummary: 'Focus on respectful dialogue.',
+      urlAccessible: true,
+      checkedAt: '2026-12-22T00:00:00Z',
+      checks: [],
+      referenceMaterials: [
+        { url: 'https://docs.google.com/document/d/abc/edit', kind: 'doc', title: 'Brand Guidelines' },
+        { url: 'https://cdn.example.com/cover.png', kind: 'image', title: 'Cover Art' },
+      ],
+    },
+  });
+  assert.ok(brief.includes('Refs: Brand Guidelines, Cover Art'));
+});
+
+test('referenceMaterials detects required source footage, resolves Drive/Dropbox downloads, and sanitizes filenames', () => {
+  assert.equal(isSourceFootageRequired('Source footage required', 'https://cdn.example.com/clip.mp4'), true);
+  assert.equal(isSourceFootageRequired('Raw Footage Pack', 'https://drive.google.com/drive/folders/abc123'), true);
+  assert.equal(isSourceFootageRequired('لقطات خام مطلوبة', 'https://cdn.example.com/raw.mp4'), true);
+  assert.equal(isSourceFootageRequired('Brand Logo PNG', 'https://cdn.example.com/logo.png'), false);
+
+  assert.equal(
+    resolveDirectDownloadUrl('https://cdn.example.com/source-clip.mp4'),
+    'https://cdn.example.com/source-clip.mp4'
+  );
+  assert.equal(
+    resolveDirectDownloadUrl('https://drive.google.com/file/d/1aBcDeFgHiJkLmNoPqRs/view?usp=sharing'),
+    'https://drive.google.com/uc?export=download&id=1aBcDeFgHiJkLmNoPqRs'
+  );
+  assert.equal(
+    resolveDirectDownloadUrl('https://drive.google.com/drive/folders/1aBcDeFgHiJkLmNoPqRs'),
+    null
+  );
+  assert.equal(
+    resolveDirectDownloadUrl('https://www.dropbox.com/s/xyz123/raw-footage.mp4?dl=0'),
+    'https://www.dropbox.com/s/xyz123/raw-footage.mp4?dl=1'
+  );
+  assert.equal(
+    resolveDirectDownloadUrl('https://www.dropbox.com/scl/fi/abc123/clip?rlkey=xyz&raw=1'),
+    'https://www.dropbox.com/scl/fi/abc123/clip?rlkey=xyz&dl=1'
+  );
+  assert.equal(
+    resolveDirectDownloadUrl('https://dl.dropboxusercontent.com/scl/fi/abc123/clip?rlkey=xyz'),
+    'https://dl.dropboxusercontent.com/scl/fi/abc123/clip?rlkey=xyz'
+  );
+  assert.equal(
+    sanitizeDownloadFilename('Dropbox Video', 'video/x-m4v', 'https://www.dropbox.com/scl/fi/abc123/clip'),
+    'Dropbox-Video.mp4'
+  );
+  assert.equal(resolveDirectDownloadUrl('https://www.youtube.com/watch?v=abc123'), null);
+  assert.equal(resolveDirectDownloadUrl('http://127.0.0.1/clip.mp4'), null);
+  assert.equal(resolveDirectDownloadUrl('https://cdn.example.com/vector.svg'), null);
+
+  assert.equal(isDownloadableReferenceUrl('https://cdn.example.com/kit.zip'), true);
+  assert.equal(isDownloadableReferenceUrl('https://cdn.example.com/brief.pdf'), true);
+  assert.equal(isDownloadableReferenceUrl('https://www.youtube.com/watch?v=abc123'), false);
+
+  assert.equal(
+    sanitizeDownloadFilename('../../evil"name\r\nclip', 'video/mp4', 'https://cdn.example.com/a.mp4'),
+    'evil-name-clip.mp4'
+  );
+  assert.equal(
+    sanitizeDownloadFilename('Raw Footage', 'application/octet-stream', 'https://cdn.example.com/source.webm'),
+    'Raw-Footage.webm'
+  );
+
+  const dlUrl = buildReferenceDownloadUrl('https://cdn.example.com/raw.mp4', 'Source Footage');
+  assert.ok(dlUrl.startsWith('/api/download-reference-media?'));
+  assert.ok(dlUrl.includes('url=https%3A%2F%2Fcdn.example.com%2Fraw.mp4'));
+  assert.ok(dlUrl.includes('title=Source+Footage'));
+
+  const fromText = extractReferenceMaterialsFromText(
+    'Source footage required: https://drive.google.com/file/d/1aBcDeFgHiJkLmNoPqRs/view\nBrand Logo: https://cdn.example.com/logo.png'
+  );
+  const footageItem = fromText.find((r) => r.url.includes('1aBcDeFgHiJkLmNoPqRs'));
+  assert.equal(footageItem?.isSourceFootage, true);
+
+  const fromHtml = extractReferenceMaterialsFromHtml(
+    '<div>Source footage required: <a href="https://cdn.example.com/podcast-raw.mp4">Download MP4</a></div>',
+    'https://contentrewards.com/campaigns/debate'
+  );
+  assert.equal(fromHtml[0]?.isSourceFootage, true);
+
+  const merged = mergeReferenceMaterials(
+    [{ url: 'https://cdn.example.com/podcast-raw.mp4', kind: 'video', title: 'Podcast Video' }],
+    fromHtml
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].isSourceFootage, true);
+
+  const partitioned = partitionReferenceMaterials(fromText);
+  assert.equal(partitioned.requiredFootage.length, 1);
+  assert.equal(partitioned.downloadable.length, 2);
+
+  // Multi-line pasted rules: Dropbox link below a "Source footage:" heading must be detected as a video
+  const multiLineText = `Source footage required:\nhttps://www.dropbox.com/scl/fi/abc123def/rawclip?rlkey=xyz&dl=0`;
+  const multiLineRefs = extractReferenceMaterialsFromText(multiLineText);
+  assert.equal(multiLineRefs.length, 1);
+  assert.equal(multiLineRefs[0].kind, 'video');
+  assert.equal(multiLineRefs[0].isSourceFootage, true);
+
+  // HTML nearby context + embedded JSON Dropbox link
+  const htmlWithDropboxJson = `<p>Raw footage:</p><a href="https://www.dropbox.com/scl/fi/link123/clip?rlkey=k1">Download</a><script>{"videoUrl":"https:\\/\\/dl.dropboxusercontent.com\\/scl\\/fi\\/vid999\\/reel?rlkey=k2"}</script>`;
+  const htmlDropboxRefs = extractReferenceMaterialsFromHtml(htmlWithDropboxJson, 'https://contentrewards.com/campaigns/demo');
+  assert.ok(htmlDropboxRefs.some((r) => r.url.includes('link123') && r.kind === 'video'));
+  assert.ok(htmlDropboxRefs.some((r) => r.url.includes('dropboxusercontent.com') && r.kind === 'video'));
+
+  // Merging doc + video entries for the same URL upgrades kind to video
+  const upgraded = mergeReferenceMaterials(
+    [{ url: 'https://www.dropbox.com/scl/fi/same123/clip?rlkey=z', kind: 'doc', title: 'dropbox.com (Document)' }],
+    [{ url: 'https://www.dropbox.com/scl/fi/same123/clip?rlkey=z', kind: 'video', title: 'Campaign Video' }]
+  );
+  assert.equal(upgraded.length, 1);
+  assert.equal(upgraded[0].kind, 'video');
+  assert.equal(upgraded[0].title, 'Campaign Video');
+
+  // Legacy saved Dropbox item with kind='doc' and video title still resolves & partitions as a direct video
+  const legacyDropbox = {
+    url: 'https://www.dropbox.com/scl/fi/legacy1/raw?rlkey=abc',
+    kind: 'doc' as const,
+    title: 'dropbox.com (Video)',
+  };
+  assert.equal(resolveEffectiveReferenceKind(legacyDropbox), 'video');
+  const legacyPartition = partitionReferenceMaterials([legacyDropbox]);
+  assert.equal(legacyPartition.videos.length, 1);
+  assert.equal(legacyPartition.directVideos.length, 1);
+});
+
+test('pickSceneMediaIndex cycles scene media cleanly and handles empty count', () => {
+  assert.equal(pickSceneMediaIndex(0, 0), -1);
+  assert.equal(pickSceneMediaIndex(2, -3), -1);
+  assert.equal(pickSceneMediaIndex(0, 3), 0);
+  assert.equal(pickSceneMediaIndex(1, 3), 1);
+  assert.equal(pickSceneMediaIndex(2, 3), 2);
+  assert.equal(pickSceneMediaIndex(3, 3), 0);
+  assert.equal(pickSceneMediaIndex(4, 2), 0);
+  assert.equal(pickSceneMediaIndex(5, 2), 1);
+  assert.equal(pickSceneMediaIndex(-1, 3), 0);
+});
+
+test('buildMediaFirstSlideshowDeck builds slides directly from campaign photos and videos without AI', () => {
+  const sampleSource = {
+    id: 'camp-media-1',
+    title: 'Creator Science Series',
+    url: 'https://contentrewards.com/campaigns/science',
+    license: 'Permitted',
+    category: 'campaign' as const,
+  };
+
+  const photoDeck = buildMediaFirstSlideshowDeck({
+    source: sampleSource,
+    language: 'en',
+    slideCount: 5,
+    images: [
+      { url: 'https://cdn.example.com/photo-1.jpg', title: 'Studio Shot' },
+      { url: 'https://cdn.example.com/photo-2.png', title: 'Host Reaction' },
+    ],
+  });
+
+  assert.equal(photoDeck.source, 'media');
+  assert.equal(photoDeck.slides.length, 5);
+  assert.equal(photoDeck.slides[0].imageUrl, 'https://cdn.example.com/photo-1.jpg');
+  assert.equal(photoDeck.slides[1].imageUrl, 'https://cdn.example.com/photo-2.png');
+  assert.equal(photoDeck.slides[2].imageUrl, 'https://cdn.example.com/photo-1.jpg');
+  assert.equal(photoDeck.slides[0].footerNote, 'Campaign photo: Studio Shot');
+  assert.equal(photoDeck.slides[1].footerNote, 'Campaign photo: Host Reaction');
+
+  const videoOnlyDeck = buildMediaFirstSlideshowDeck({
+    source: sampleSource,
+    language: 'ar',
+    slideCount: 4,
+    images: [],
+    videos: [{ url: 'https://cdn.example.com/raw.mp4', title: 'مقطع خام' }],
+  });
+
+  assert.equal(videoOnlyDeck.source, 'media');
+  assert.equal(videoOnlyDeck.slides[0].imageUrl, undefined);
+  assert.equal(videoOnlyDeck.slides[0].footerNote, 'فيديو المصدر: مقطع خام');
+
+  const noMediaDeck = buildMediaFirstSlideshowDeck({
+    source: sampleSource,
+    language: 'en',
+    slideCount: 4,
+    images: [],
+    videos: [],
+  });
+  assert.equal(noMediaDeck.source, 'offline');
+});
+
+test('shouldUseStoryboardScenes skips storyboard scenes when video already has audio', () => {
+  assert.equal(
+    shouldUseStoryboardScenes({ bgMediaKind: 'video', videoHasAudio: true }),
+    false
+  );
+  assert.equal(
+    shouldUseStoryboardScenes({
+      bgMediaKind: 'video',
+      videoHasAudio: true,
+      forceStoryboardOverride: true,
+    }),
+    true
+  );
+  assert.equal(
+    shouldUseStoryboardScenes({ bgMediaKind: 'video', videoHasAudio: false }),
+    true
+  );
+  assert.equal(
+    shouldUseStoryboardScenes({ bgMediaKind: 'image', videoHasAudio: true }),
+    true
+  );
+  assert.equal(
+    shouldUseStoryboardScenes({ bgMediaKind: null, videoHasAudio: false }),
+    true
+  );
+});
+
+test('resolveVideoExportDimensions preserves original aspect ratio with even encoder dimensions', () => {
+  assert.deepEqual(
+    resolveVideoExportDimensions({
+      mode: 'original',
+      quality: '720p',
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+    }),
+    { width: 1280, height: 720 }
+  );
+  assert.deepEqual(
+    resolveVideoExportDimensions({
+      mode: 'original',
+      quality: '1080p',
+      sourceWidth: 1080,
+      sourceHeight: 1350,
+    }),
+    { width: 1080, height: 1350 }
+  );
+  assert.deepEqual(
+    resolveVideoExportDimensions({
+      mode: 'original',
+      quality: '720p',
+      sourceWidth: 853,
+      sourceHeight: 481,
+    }),
+    { width: 854, height: 482 }
+  );
+  assert.deepEqual(
+    resolveVideoExportDimensions({
+      mode: 'vertical_9_16',
+      quality: '1080p',
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+    }),
+    { width: 1080, height: 1920 }
+  );
+  assert.deepEqual(
+    resolveVideoExportDimensions({
+      mode: 'original',
+      quality: '720p',
+    }),
+    { width: 720, height: 1280 }
+  );
+});
+
+test('inferVideoFileExtension preserves original container extensions', () => {
+  assert.equal(inferVideoFileExtension('video/mp4'), '.mp4');
+  assert.equal(inferVideoFileExtension('video/quicktime'), '.mov');
+  assert.equal(inferVideoFileExtension('video/x-m4v'), '.m4v');
+  assert.equal(inferVideoFileExtension('video/webm;codecs=vp9'), '.webm');
+  assert.equal(inferVideoFileExtension('clip.MOV'), '.mov');
+  assert.equal(inferVideoFileExtension('raw.mkv'), '.mkv');
+  assert.equal(inferVideoFileExtension(''), '.webm');
+});
+
+
+
+
+

@@ -917,6 +917,7 @@ export default function App() {
             lastRunAt={state.lastRunAt}
             bannedWords={state.settings.bannedWords}
             neutralReplacements={state.settings.neutralReplacements}
+            socialLinks={state.settings.socialLinks}
             onToggleColorMode={handleToggleColorMode}
             onRunFlow={handleRunFlowFromDashboard}
             onNewClip={openNewClipModal}

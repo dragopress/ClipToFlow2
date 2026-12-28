@@ -19,6 +19,7 @@ import {
   Pencil,
   Play,
   Send,
+  Share2,
   Sparkles,
   Sun,
   Trash2,
@@ -32,6 +33,7 @@ import type {
   ClipStatus,
   CustomTopic,
   FlowLogEntry,
+  SocialPlatformId,
   SourceItem,
   SubmissionStatus,
   ThemePreference,
@@ -63,6 +65,7 @@ import {
   renderReelToWebm,
 } from '../utils/videoRenderer';
 import { PublishClipModal } from './PublishClipModal';
+import { QuickShareModal } from './QuickShareModal';
 import { ReelPreview } from './ReelPreview';
 import { SwipeableClipCard } from './SwipeableClipCard';
 
@@ -83,6 +86,7 @@ interface DashboardViewProps {
   lastRunAt: string | null;
   bannedWords?: string[];
   neutralReplacements?: Record<string, string>;
+  socialLinks?: Partial<Record<SocialPlatformId, string>>;
   onToggleColorMode: () => void;
   onRunFlow: () => void;
   onNewClip: () => void;
@@ -129,6 +133,7 @@ export function DashboardView({
   lastRunAt,
   bannedWords = [],
   neutralReplacements = {},
+  socialLinks,
   onToggleColorMode,
   onRunFlow,
   onNewClip,
@@ -148,6 +153,7 @@ export function DashboardView({
   const isAr = uiLanguage === 'ar';
   const [previewClip, setPreviewClip] = useState<ClipItem | null>(null);
   const [directPublishClip, setDirectPublishClip] = useState<ClipItem | null>(null);
+  const [quickShareClip, setQuickShareClip] = useState<ClipItem | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'review' | 'scheduled' | 'published' | 'rejected'>('all');
   const [queueView, setQueueView] = useState<'list' | 'calendar'>('list');
@@ -1129,6 +1135,16 @@ export function DashboardView({
 
                       <button
                         type="button"
+                        onClick={() => setQuickShareClip(clip)}
+                        aria-label={`Quick share ${clip.hook} to TikTok, Instagram, or YouTube`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                      >
+                        <Share2 className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+                        {copy.quickShare}
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() =>
                           handleCopyText(
                             `cap-${clip.id}`,
@@ -1537,6 +1553,14 @@ export function DashboardView({
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 job.json
               </button>
+              <button
+                type="button"
+                onClick={() => setQuickShareClip(previewClip)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] text-white text-xs font-semibold ms-auto cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                {copy.quickShare}
+              </button>
             </div>
           </div>
         </div>
@@ -1561,6 +1585,17 @@ export function DashboardView({
             });
             setDirectPublishClip(null);
           }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Quick Share Sheet for TikTok, Instagram, and YouTube */}
+      {quickShareClip && (
+        <QuickShareModal
+          clip={quickShareClip}
+          isAr={isAr}
+          socialLinks={socialLinks}
+          onClose={() => setQuickShareClip(null)}
           onNotify={onNotify}
         />
       )}

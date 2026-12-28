@@ -5,6 +5,8 @@ import {
   AudioLines,
   CheckCircle2,
   Download,
+  ExternalLink,
+  FileText,
   Film,
   GalleryHorizontalEnd,
   Image as ImageIcon,
@@ -17,6 +19,7 @@ import {
   Square,
   Trash2,
   Upload,
+  Video,
   Volume2,
   VolumeX,
   Wand2,
@@ -24,6 +27,7 @@ import {
 } from 'lucide-react';
 import { TOPIC_META } from '../data/defaults';
 import type {
+  CampaignReferenceMaterial,
   ClipItem,
   CustomTopic,
   ReelScene,
@@ -60,7 +64,12 @@ import {
   type CanvasBackgroundMedia,
   computeWaveformPeaks,
   drawReelFrame,
+  type ExportAspectMode,
+  inferVideoFileExtension,
+  probeVideoAudioTrack,
   renderReelToWebm,
+  resolveVideoExportDimensions,
+  shouldUseStoryboardScenes,
 } from '../utils/videoRenderer';
 import { exportClipPostPackZip } from '../utils/postPack';
 import {
@@ -70,6 +79,16 @@ import {
   VISUAL_MOTIF_LIST,
 } from '../utils/visualBgGenerator';
 import { summarizeSourceSubject } from '../utils/slideshow';
+import {
+  buildReferenceDownloadUrl,
+  buildReferenceProxyUrl,
+  isDirectRenderableVideoUrl,
+  isDownloadableReferenceUrl,
+  isSourceFootageRequired,
+  partitionReferenceMaterials,
+  sanitizeDownloadFilename,
+} from '../utils/referenceMaterials';
+import { downloadBlob } from '../utils/storage';
 import { SlideshowGeneratorPanel } from './SlideshowGeneratorPanel';
 
 interface VideoGeneratorModalProps {
@@ -161,6 +180,12 @@ export function VideoGeneratorModal({
     () => (activeSource ? classifySourceCategory(activeSource) : 'debate'),
     [activeSource]
   );
+  const sourceRefs = useMemo(
+    () => partitionReferenceMaterials(activeSource?.campaignRules?.referenceMaterials),
+    [activeSource]
+  );
+  const hasCampaignMedia =
+    sourceRefs.directVideos.length > 0 || sourceRefs.directImages.length > 0;
   const defaultSourceTitle =
     activeSource?.title ??
     initialClip?.sourceTitle ??
@@ -285,7 +310,7 @@ export function VideoGeneratorModal({
 
   // Podcast audio upload / auto-synthesis + waveform sync state
   const [audioFileName, setAudioFileName] = useState<string | null>(null);
-  const [audioSourceKind, setAudioSourceKind] = useState<'uploaded' | 'auto' | null>(null);
+  const [audioSourceKind, setAudioSourceKind] = useState<'uploaded' | 'video' | 'auto' | null>(null);
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
   const [audioStartSec, setAudioStartSec] = useState(0);
   const [audioVolume, setAudioVolume] = useState(0.85);
@@ -300,6 +325,7 @@ export function VideoGeneratorModal({
   const [generatingScript, setGeneratingScript] = useState(false);
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [usedOfflineDraft, setUsedOfflineDraft] = useState(false);
+  const [usedMediaFirstScript, setUsedMediaFirstScript] = useState(false);
   const [isPlayingPreview, setIsPlayingPreview] = useState(true);
 
   const [rendering, setRendering] = useState(false);
@@ -307,15 +333,26 @@ export function VideoGeneratorModal({
   const [renderError, setRenderError] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [renderedBlob, setRenderedBlob] = useState<Blob | null>(null);
+  const [renderedExt, setRenderedExt] = useState<string>('.webm');
+  const [exportFormat, setExportFormat] = useState<ExportAspectMode>('vertical_9_16');
   const [exportingPack, setExportingPack] = useState(false);
 
   // Speaker photo / video background state
   const [bgMediaEl, setBgMediaEl] = useState<CanvasBackgroundMedia>(null);
   const [bgMediaName, setBgMediaName] = useState<string | null>(null);
   const [bgMediaKind, setBgMediaKind] = useState<'image' | 'video' | null>(null);
+  const [bgVideoDims, setBgVideoDims] = useState<{ width: number; height: number } | null>(null);
+  const [videoHasAudio, setVideoHasAudio] = useState(false);
+  const [checkingVideoAudio, setCheckingVideoAudio] = useState(false);
+  const [forceStoryboardOnVideoAudio, setForceStoryboardOnVideoAudio] = useState(false);
   const [bgObjectUrl, setBgObjectUrl] = useState<string | null>(null);
+  const [bgMediaUrl, setBgMediaUrl] = useState<string | null>(null);
+  const [bgLoadingUrl, setBgLoadingUrl] = useState<string | null>(null);
   const [bgDim, setBgDim] = useState(0.45);
   const [bgError, setBgError] = useState<string | null>(null);
+  const [preferAiWithMedia, setPreferAiWithMedia] = useState(false);
+  const [cycleCampaignPhotos, setCycleCampaignPhotos] = useState(true);
+  const [campaignImageEls, setCampaignImageEls] = useState<HTMLImageElement[]>([]);
 
   // Transcript-driven procedural 9:16 AI background visuals state
   const [visualPlan, setVisualPlan] = useState<VisualBackgroundPlan | null>(null);
@@ -333,6 +370,26 @@ export function VideoGeneratorModal({
   const previewAudioSrcRef = useRef<AudioBufferSourceNode | null>(null);
   const autoOpenedRef = useRef(false);
   const autoBgOpenedRef = useRef(false);
+  const manualBgChosenRef = useRef(false);
+  const bgFetchTokenRef = useRef(0);
+  const campaignPhotoUrlsRef = useRef<string[]>([]);
+  const audioSourceKindRef = useRef<'uploaded' | 'video' | 'auto' | null>(null);
+  const videoHasAudioRef = useRef(false);
+  const bgSourceBlobRef = useRef<Blob | null>(null);
+
+  const skipStoryboardScenes = !shouldUseStoryboardScenes({
+    bgMediaKind,
+    videoHasAudio,
+    forceStoryboardOverride: forceStoryboardOnVideoAudio,
+  });
+
+  useEffect(() => {
+    audioSourceKindRef.current = audioSourceKind;
+  }, [audioSourceKind]);
+
+  useEffect(() => {
+    videoHasAudioRef.current = videoHasAudio;
+  }, [videoHasAudio]);
 
   // Compute waveform peaks for the trimmed audio window [audioStartSec .. audioStartSec + durationSec]
   const waveformPeaks = useMemo(() => {
@@ -400,10 +457,11 @@ export function VideoGeneratorModal({
   // Optional auto-generated 9:16 background visuals on handoff from a campaign without a video
   useEffect(() => {
     if (!autoGenerateVisualBgOnOpen || autoBgOpenedRef.current) return;
+    if (hasCampaignMedia && !preferAiWithMedia) return;
     autoBgOpenedRef.current = true;
     void handleGenerateVisualPlan(prompt, script.scenes, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoGenerateVisualBgOnOpen]);
+  }, [autoGenerateVisualBgOnOpen, hasCampaignMedia, preferAiWithMedia]);
 
   // Sync live preview audio playback when playing with uploaded or auto-generated audio
   useEffect(() => {
@@ -443,7 +501,9 @@ export function VideoGeneratorModal({
   // Optional browser TTS voiceover preview synced to scene captions
   useEffect(() => {
     stopVoicePreview();
-    if (!voicePreviewEnabled || !isPlayingPreview || videoUrl || rendering) return;
+    if (!voicePreviewEnabled || !isPlayingPreview || videoUrl || rendering || skipStoryboardScenes) {
+      return;
+    }
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
 
     const narrationText = script.scenes.map((s) => s.caption.trim()).filter(Boolean).join('. ');
@@ -459,12 +519,33 @@ export function VideoGeneratorModal({
       // ignore synthesis failure in restricted browsers
     }
     return () => stopVoicePreview();
-  }, [voicePreviewEnabled, isPlayingPreview, videoUrl, rendering, script.scenes]);
+  }, [voicePreviewEnabled, isPlayingPreview, videoUrl, rendering, skipStoryboardScenes, script.scenes]);
 
   const neutrality = useMemo(() => {
     const combinedCaptions = script.scenes.map((s) => s.caption).join(' ');
     return checkNeutrality(script.hook, combinedCaptions, bannedWords, neutralReplacements);
   }, [script, bannedWords, neutralReplacements]);
+
+  const activeBgMediaList = useMemo<CanvasBackgroundMedia[] | undefined>(() => {
+    if (!cycleCampaignPhotos || bgMediaKind === 'video' || campaignImageEls.length < 2) {
+      return undefined;
+    }
+    return campaignImageEls;
+  }, [cycleCampaignPhotos, bgMediaKind, campaignImageEls]);
+
+  const useOriginalFormat =
+    bgMediaKind === 'video' && exportFormat === 'original' && Boolean(bgVideoDims);
+  const activeMediaFit: 'cover' | 'contain' = useOriginalFormat ? 'contain' : 'cover';
+  const previewDims = useMemo(() => {
+    if (!useOriginalFormat || !bgVideoDims) return { width: 360, height: 640 };
+    const longest = Math.max(bgVideoDims.width, bgVideoDims.height);
+    const scale = longest > 640 ? 640 / longest : 1;
+    return {
+      width: Math.max(2, Math.round((bgVideoDims.width * scale) / 2) * 2),
+      height: Math.max(2, Math.round((bgVideoDims.height * scale) / 2) * 2),
+    };
+  }, [useOriginalFormat, bgVideoDims]);
+  const isLandscapePreview = previewDims.width > previewDims.height;
 
   // Live animated canvas preview loop (ref avoids 60fps React re-renders)
   useEffect(() => {
@@ -494,7 +575,10 @@ export function VideoGeneratorModal({
         bgMediaEl,
         bgDim,
         visualPlan,
-        visualPlanDim
+        visualPlanDim,
+        activeBgMediaList,
+        skipStoryboardScenes,
+        activeMediaFit
       );
       if (isPlayingPreview) {
         rafId = window.requestAnimationFrame(frame);
@@ -512,14 +596,17 @@ export function VideoGeneratorModal({
       bgMediaEl,
       bgDim,
       visualPlan,
-      visualPlanDim
+      visualPlanDim,
+      activeBgMediaList,
+      skipStoryboardScenes,
+      activeMediaFit
     );
     if (isPlayingPreview) {
       rafId = window.requestAnimationFrame(frame);
     }
 
     return () => window.cancelAnimationFrame(rafId);
-  }, [script, activeTopicTag, isPlayingPreview, videoUrl, waveformPeaks, bgMediaEl, bgDim, visualPlan, visualPlanDim]);
+  }, [script, activeTopicTag, isPlayingPreview, videoUrl, waveformPeaks, bgMediaEl, bgDim, visualPlan, visualPlanDim, activeBgMediaList, skipStoryboardScenes, activeMediaFit, previewDims]);
 
   useEffect(() => {
     return () => {
@@ -531,16 +618,342 @@ export function VideoGeneratorModal({
     if (!bgMediaEl || !(typeof HTMLVideoElement !== 'undefined' && bgMediaEl instanceof HTMLVideoElement)) {
       return;
     }
-    if (isPlayingPreview && !videoUrl && !rendering) {
+    // Never pause bgMediaEl while renderReelToWebm is actively recording frames from it!
+    if (rendering) return;
+    if (isPlayingPreview && !videoUrl) {
       bgMediaEl.play().catch(() => {});
     } else {
       bgMediaEl.pause();
     }
   }, [bgMediaEl, isPlayingPreview, videoUrl, rendering]);
 
+  async function loadRemoteBackgroundRef(
+    item: CampaignReferenceMaterial,
+    options: { silent?: boolean; manual?: boolean } = {}
+  ) {
+    const { silent = false, manual = false } = options;
+    if (manual) manualBgChosenRef.current = true;
+    const isVideo = item.kind === 'video' && isDirectRenderableVideoUrl(item.url);
+    const token = ++bgFetchTokenRef.current;
+    setBgLoadingUrl(item.url);
+    if (!silent) setBgError(null);
+
+    try {
+      const response = await fetch(buildReferenceProxyUrl(item.url));
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const blob = await response.blob();
+      if (bgFetchTokenRef.current !== token) return;
+
+      const mime = blob.type.toLowerCase();
+      const loadAsVideo = isVideo || mime.startsWith('video/');
+      const objectUrl = URL.createObjectURL(blob);
+
+      if (loadAsVideo) {
+        const video = document.createElement('video');
+        video.src = objectUrl;
+        video.muted = true;
+        video.loop = true;
+        video.playsInline = true;
+        video.onloadeddata = () => {
+          if (bgFetchTokenRef.current !== token) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          setBgObjectUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return objectUrl;
+          });
+          bgSourceBlobRef.current = blob;
+          setBgVideoDims(
+            video.videoWidth > 0 && video.videoHeight > 0
+              ? { width: video.videoWidth, height: video.videoHeight }
+              : null
+          );
+          setExportFormat('original');
+          setBgMediaEl(video);
+          setBgMediaName(item.title || 'Campaign video');
+          setBgMediaKind('video');
+          setBgMediaUrl(item.url);
+          setVisualPlan(null);
+          setBgLoadingUrl(null);
+          setBgError(null);
+          video.play().catch(() => {});
+          void applyVideoAudioProbe(video, blob, item.title || 'Campaign video', token, silent);
+          if (!silent) {
+            onNotify(
+              isAr
+                ? `تم استخدام فيديو الحملة كخلفية (${item.title}).`
+                : `Using campaign video as background (${item.title}).`,
+              'success'
+            );
+          }
+        };
+        video.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          if (bgFetchTokenRef.current !== token) return;
+          setBgLoadingUrl(null);
+          if (!silent) {
+            setBgError(
+              isAr
+                ? 'تعذر تحميل فيديو المرجع في المتصفح.'
+                : 'Could not decode this campaign video in the browser.'
+            );
+          }
+        };
+      } else {
+        const img = new Image();
+        img.onload = () => {
+          if (bgFetchTokenRef.current !== token) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          setBgObjectUrl((prev) => {
+            if (prev) URL.revokeObjectURL(prev);
+            return objectUrl;
+          });
+          bgSourceBlobRef.current = null;
+          setBgVideoDims(null);
+          setExportFormat('vertical_9_16');
+          setBgMediaEl(img);
+          setBgMediaName(item.title || 'Campaign image');
+          setBgMediaKind('image');
+          setBgMediaUrl(item.url);
+          resetVideoAudioState();
+          setVisualPlan(null);
+          setBgLoadingUrl(null);
+          setBgError(null);
+          if (!silent) {
+            onNotify(
+              isAr
+                ? `تم استخدام صورة الحملة كخلفية (${item.title}).`
+                : `Using campaign image as background (${item.title}).`,
+              'success'
+            );
+          }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          if (bgFetchTokenRef.current !== token) return;
+          setBgLoadingUrl(null);
+          if (!silent) {
+            setBgError(
+              isAr
+                ? 'تعذر تحميل صورة المرجع كخلفية.'
+                : 'Could not load this campaign image as a background.'
+            );
+          }
+        };
+        img.src = objectUrl;
+      }
+    } catch {
+      if (bgFetchTokenRef.current !== token) return;
+      setBgLoadingUrl(null);
+      if (!silent) {
+        setBgError(
+          isAr
+            ? 'تعذر جلب ملف المرجع (قد يكون الرابط محمياً أو غير متاح).'
+            : 'Could not fetch this campaign asset (host may block hotlinking).'
+        );
+      }
+    }
+  }
+
+  const [downloadingRefUrl, setDownloadingRefUrl] = useState<string | null>(null);
+
+  async function handleDownloadRefAsset(item: CampaignReferenceMaterial) {
+    setDownloadingRefUrl(item.url);
+    try {
+      const response = await fetch(buildReferenceDownloadUrl(item.url, item.title));
+      if (!response.ok) {
+        let msg = isAr
+          ? 'تعذر التحميل المباشر. افتح الرابط لتحميله.'
+          : 'Could not download directly. Open the link to save it.';
+        try {
+          const payload = (await response.json()) as { error?: string };
+          if (payload?.error) msg = payload.error;
+        } catch {
+          // ignore
+        }
+        onNotify(`${item.title}: ${msg}`, 'error');
+        return;
+      }
+      const blob = await response.blob();
+      const contentType = response.headers.get('content-type') ?? blob.type ?? '';
+      const filename = sanitizeDownloadFilename(item.title, contentType, item.url);
+      downloadBlob(filename, blob);
+      onNotify(
+        isAr ? `تم تحميل ${filename} للتحرير.` : `Downloaded ${filename} for editing.`,
+        'success'
+      );
+    } catch {
+      onNotify(
+        isAr ? 'تعذر تحميل ملف المصدر.' : 'Could not download source footage file.',
+        'error'
+      );
+    } finally {
+      setDownloadingRefUrl(null);
+    }
+  }
+
+  // Automatically apply the best fetched campaign media (required source footage video first, then direct video, else raster image)
+  useEffect(() => {
+    if (manualBgChosenRef.current) return;
+    const requiredDirectVideo = sourceRefs.requiredFootage.find(
+      (item) => item.kind === 'video' && isDirectRenderableVideoUrl(item.url)
+    );
+    const requiredDirectImage = sourceRefs.requiredFootage.find(
+      (item) => item.kind === 'image' && sourceRefs.directImages.some((i) => i.url === item.url)
+    );
+    const preferred =
+      requiredDirectVideo ??
+      requiredDirectImage ??
+      sourceRefs.directVideos[0] ??
+      sourceRefs.directImages[0] ??
+      null;
+    if (!preferred) return;
+    if (bgMediaUrl === preferred.url) return;
+    void loadRemoteBackgroundRef(preferred, { silent: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSource?.id, sourceRefs.requiredFootage, sourceRefs.directVideos, sourceRefs.directImages]);
+
+  // Preload up to 6 campaign photos via our CORS-safe proxy so Reels cycle through real photos per scene
+  useEffect(() => {
+    const imgs = sourceRefs.directImages.slice(0, 6);
+    if (imgs.length < 2) {
+      campaignPhotoUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      campaignPhotoUrlsRef.current = [];
+      setCampaignImageEls([]);
+      return;
+    }
+
+    let cancelled = false;
+    let committed = false;
+    const loadedUrls: string[] = [];
+
+    void (async () => {
+      const results = await Promise.all(
+        imgs.map(async (item) => {
+          try {
+            const response = await fetch(buildReferenceProxyUrl(item.url));
+            if (!response.ok) return null;
+            const blob = await response.blob();
+            if (cancelled) return null;
+            const objectUrl = URL.createObjectURL(blob);
+            loadedUrls.push(objectUrl);
+            const img = await new Promise<HTMLImageElement | null>((resolve) => {
+              const el = new Image();
+              el.onload = () => resolve(el);
+              el.onerror = () => resolve(null);
+              el.src = objectUrl;
+            });
+            return img;
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      if (cancelled) {
+        loadedUrls.forEach((u) => URL.revokeObjectURL(u));
+        return;
+      }
+      campaignPhotoUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      campaignPhotoUrlsRef.current = loadedUrls;
+      committed = true;
+      setCampaignImageEls(results.filter((el): el is HTMLImageElement => Boolean(el)));
+    })();
+
+    return () => {
+      cancelled = true;
+      if (!committed) {
+        loadedUrls.forEach((u) => URL.revokeObjectURL(u));
+      }
+    };
+  }, [activeSource?.id, sourceRefs.directImages]);
+
+  useEffect(() => {
+    return () => {
+      campaignPhotoUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      campaignPhotoUrlsRef.current = [];
+    };
+  }, []);
+
+  function resetVideoAudioState() {
+    videoHasAudioRef.current = false;
+    setVideoHasAudio(false);
+    setCheckingVideoAudio(false);
+    setForceStoryboardOnVideoAudio(false);
+    if (audioSourceKindRef.current === 'video') {
+      stopPreviewAudio();
+      audioSourceKindRef.current = null;
+      setAudioSourceKind(null);
+      setAudioBuffer(null);
+      setAudioFileName(null);
+      setAudioStartSec(0);
+      setLastSyncedAt(null);
+    }
+  }
+
+  async function applyVideoAudioProbe(
+    video: HTMLVideoElement,
+    sourceBlob: Blob,
+    label: string,
+    token: number,
+    silent = false
+  ) {
+    setCheckingVideoAudio(true);
+    try {
+      const result = await probeVideoAudioTrack(video, sourceBlob);
+      if (bgFetchTokenRef.current !== token) return;
+
+      if (result.hasAudio) {
+        videoHasAudioRef.current = true;
+        setVideoHasAudio(true);
+        setForceStoryboardOnVideoAudio(false);
+        setUsedMediaFirstScript(false);
+        setUsedOfflineDraft(false);
+        setVisualPlan(null);
+        setBgDim(0);
+
+        if (result.audioBuffer && audioSourceKindRef.current !== 'uploaded') {
+          stopPreviewAudio();
+          audioSourceKindRef.current = 'video';
+          setAudioSourceKind('video');
+          setAudioBuffer(result.audioBuffer);
+          setAudioFileName(label);
+          setAudioStartSec(0);
+          setLastSyncedAt(null);
+          setAudioError(null);
+          previewTimeRef.current = 0;
+        }
+
+        if (!silent || result.audioBuffer) {
+          onNotify(
+            isAr
+              ? 'تم اكتشاف صوت في الفيديو — تم تخطي مشاهد الستوري بورد والاحتفاظ بالصوت الأصلي.'
+              : 'Video already has audio — Storyboard scenes skipped and original audio kept.',
+            'info'
+          );
+        }
+      } else {
+        resetVideoAudioState();
+      }
+    } finally {
+      if (bgFetchTokenRef.current === token) {
+        setCheckingVideoAudio(false);
+      }
+    }
+  }
+
   function handleBgFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
+    manualBgChosenRef.current = true;
+    const token = ++bgFetchTokenRef.current;
+    setBgLoadingUrl(null);
+    setBgMediaUrl(null);
     setBgError(null);
 
     if (bgObjectUrl) URL.revokeObjectURL(bgObjectUrl);
@@ -554,11 +967,21 @@ export function VideoGeneratorModal({
       video.loop = true;
       video.playsInline = true;
       video.onloadeddata = () => {
+        if (bgFetchTokenRef.current !== token) return;
+        bgSourceBlobRef.current = file;
+        setBgVideoDims(
+          video.videoWidth > 0 && video.videoHeight > 0
+            ? { width: video.videoWidth, height: video.videoHeight }
+            : null
+        );
+        setExportFormat('original');
         setBgMediaEl(video);
         setBgMediaName(file.name);
         setBgMediaKind('video');
+        setVisualPlan(null);
         video.play().catch(() => {});
         onNotify(`Loaded speaker video background (${file.name}).`, 'success');
+        void applyVideoAudioProbe(video, file, file.name, token, false);
       };
       video.onerror = () => {
         URL.revokeObjectURL(objectUrl);
@@ -568,9 +991,15 @@ export function VideoGeneratorModal({
     } else {
       const img = new Image();
       img.onload = () => {
+        if (bgFetchTokenRef.current !== token) return;
+        bgSourceBlobRef.current = null;
+        setBgVideoDims(null);
+        setExportFormat('vertical_9_16');
         setBgMediaEl(img);
         setBgMediaName(file.name);
         setBgMediaKind('image');
+        resetVideoAudioState();
+        setVisualPlan(null);
         onNotify(`Loaded speaker photo background (${file.name}).`, 'success');
       };
       img.onerror = () => {
@@ -584,14 +1013,22 @@ export function VideoGeneratorModal({
   }
 
   function handleClearBgMedia() {
+    manualBgChosenRef.current = true;
+    bgFetchTokenRef.current += 1;
+    setBgLoadingUrl(null);
+    setBgMediaUrl(null);
     if (bgMediaEl && typeof HTMLVideoElement !== 'undefined' && bgMediaEl instanceof HTMLVideoElement) {
       bgMediaEl.pause();
     }
     if (bgObjectUrl) URL.revokeObjectURL(bgObjectUrl);
+    bgSourceBlobRef.current = null;
+    setBgVideoDims(null);
+    setExportFormat('vertical_9_16');
     setBgObjectUrl(null);
     setBgMediaEl(null);
     setBgMediaName(null);
     setBgMediaKind(null);
+    resetVideoAudioState();
     setBgError(null);
   }
 
@@ -618,10 +1055,17 @@ export function VideoGeneratorModal({
     targetTopic: TopicId = topic,
     silent = false
   ) {
+    if (silent && videoHasAudioRef.current) {
+      return null;
+    }
     setSynthesizingAudio(true);
     setAudioError(null);
     try {
       const generated = await synthesizeStudioAudioBed(targetScript, targetTopic);
+      if (silent && videoHasAudioRef.current) {
+        return null;
+      }
+      audioSourceKindRef.current = 'auto';
       setAudioBuffer(generated);
       setAudioSourceKind('auto');
       setAudioFileName(
@@ -681,6 +1125,7 @@ export function VideoGeneratorModal({
       const ctx = new AudioCtxCtor();
       try {
         const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        audioSourceKindRef.current = 'uploaded';
         setAudioBuffer(decoded);
         setAudioSourceKind('uploaded');
         setAudioFileName(file.name);
@@ -732,6 +1177,7 @@ export function VideoGeneratorModal({
 
   function handleClearAudio() {
     stopPreviewAudio();
+    audioSourceKindRef.current = null;
     setAudioBuffer(null);
     setAudioSourceKind(null);
     setAudioFileName(null);
@@ -744,6 +1190,11 @@ export function VideoGeneratorModal({
     setSelectedSourceId(nextId);
     const nextSrc = sources.find((s) => s.id === nextId) ?? null;
     if (!nextSrc) return;
+    // Allow the newly selected campaign's fetched media to auto-load
+    manualBgChosenRef.current = false;
+    setBgMediaUrl(null);
+    setPreferAiWithMedia(false);
+    setVisualPlan(null);
     const linked = resolveTopicFocusForSource(nextSrc, campaignTopics, winningTheme);
     setTopicFocus(linked.choice as TopicFocusChoice);
     setTopicFocusAutoLinked(linked.isAutoLinked);
@@ -766,9 +1217,19 @@ export function VideoGeneratorModal({
   function handleAutoDraftBrief() {
     const resolved = resolveEffectiveTopic(topicFocus, winningTheme, prompt);
     setTopic(resolved);
+    const refTitles = (activeSource?.campaignRules?.referenceMaterials ?? [])
+      .slice(0, 3)
+      .map((r) => r.title.trim())
+      .filter(Boolean);
+    const refsSuffix =
+      refTitles.length > 0
+        ? isAr
+          ? ` | مراجع: ${refTitles.join('، ')}`
+          : ` | Refs: ${refTitles.join(', ')}`
+        : '';
     const nextBrief = activeCustomTopic
-      ? buildBriefForCampaignTopic(activeCustomTopic, defaultSourceTitle, language)
-      : buildAutoBriefForTopic(resolved, defaultSourceTitle, language);
+      ? `${buildBriefForCampaignTopic(activeCustomTopic, defaultSourceTitle, language)}${refsSuffix}`
+      : `${buildAutoBriefForTopic(resolved, defaultSourceTitle, language)}${refsSuffix}`;
     setPrompt(nextBrief);
     setStyle(activeCustomTopic ? 'debate_split' : pickBestStyleForTopic(resolved));
     onNotify(
@@ -783,10 +1244,32 @@ export function VideoGeneratorModal({
     targetPrompt: string,
     targetTopic: TopicId,
     targetStyle: ReelVisualStyle
-  ): Promise<{ nextScript: ReelVideoScript; offline: boolean }> {
+  ): Promise<{ nextScript: ReelVideoScript; offline: boolean; mediaFirst?: boolean }> {
     setGeneratingScript(true);
     setScriptError(null);
     setUsedOfflineDraft(false);
+    setUsedMediaFirstScript(false);
+
+    if (hasCampaignMedia && !preferAiWithMedia) {
+      try {
+        const localScript = generateOfflineReelScript({
+          prompt: targetPrompt.trim(),
+          hook: '',
+          topic: targetTopic,
+          durationSec,
+          language,
+          style: targetStyle,
+        });
+        setScript(localScript);
+        setVisualPlan(null);
+        setUsedMediaFirstScript(true);
+        previewTimeRef.current = 0;
+        setIsPlayingPreview(true);
+        return { nextScript: localScript, offline: true, mediaFirst: true };
+      } finally {
+        setGeneratingScript(false);
+      }
+    }
 
     try {
       const response = await fetch('/api/generate-reel-script', {
@@ -858,22 +1341,35 @@ export function VideoGeneratorModal({
   }
 
   async function handleGenerateScript() {
+    if (skipStoryboardScenes) {
+      onNotify(
+        isAr
+          ? 'هذا الفيديو يحتوي على صوت بالفعل — تم تخطي مشاهد الستوري بورد.'
+          : 'This video already has audio — Storyboard scenes are skipped.',
+        'info'
+      );
+      return;
+    }
     const cleanPrompt =
       prompt.trim() || buildAutoBriefForTopic(topic, defaultSourceTitle, language);
     if (!prompt.trim()) {
       setPrompt(cleanPrompt);
     }
     try {
-      const { offline } = await generateScriptInternal(cleanPrompt, topic, style);
+      const { offline, mediaFirst } = await generateScriptInternal(cleanPrompt, topic, style);
       onNotify(
-        offline
+        mediaFirst
           ? isAr
-            ? 'تم استخدام مسودة محلية (تم بلوغ حد الحصة اليومية).'
-            : 'AI quota reached — loaded local offline storyboard draft.'
-          : isAr
-            ? 'تم توليد سيناريو محايد من 4 مشاهد.'
-            : 'Generated neutral 4-scene Reel script.',
-        offline ? 'info' : 'success'
+            ? 'تم إعداد سيناريو محلي باستخدام وسائط الحملة (بدون ذكاء اصطناعي).'
+            : 'Using local script with your campaign media (no AI used).'
+          : offline
+            ? isAr
+              ? 'تم استخدام مسودة محلية (تم بلوغ حد الحصة اليومية).'
+              : 'AI quota reached — loaded local offline storyboard draft.'
+            : isAr
+              ? 'تم توليد سيناريو محايد من 4 مشاهد.'
+              : 'Generated neutral 4-scene Reel script.',
+        offline && !mediaFirst ? 'info' : 'success'
       );
     } catch (err) {
       setScriptError(
@@ -911,15 +1407,26 @@ export function VideoGeneratorModal({
         : buildAutoBriefForTopic(resolvedTopic, defaultSourceTitle, language);
       setPrompt(nextBrief);
 
-      // 3. Auto-generate 4 balanced storyboard scenes
-      const { nextScript, offline } = await generateScriptInternal(
+      // When the loaded video already has its own audio, skip Storyboard scenes and preserve its audio
+      if (skipStoryboardScenes) {
+        setVisualPlan(null);
+        const summary = isAr
+          ? 'الفيديو يحتوي على صوت بالفعل — تم تخطي مشاهد الستوري بورد والاحتفاظ بالصوت الأصلي.'
+          : 'Original video audio kept — Storyboard scenes skipped.';
+        setAutoStatusNote(summary);
+        onNotify(summary, 'success');
+        return;
+      }
+
+      // 3. Auto-generate 4 balanced storyboard scenes (local when campaign media exists)
+      const { nextScript, offline, mediaFirst } = await generateScriptInternal(
         nextBrief,
         resolvedTopic,
         matchedStyle
       );
 
       // 4. Auto-generate synced studio audio bed (or re-sync existing uploaded podcast audio)
-      if (audioSourceKind === 'uploaded' && audioBuffer) {
+      if ((audioSourceKind === 'uploaded' || audioSourceKind === 'video') && audioBuffer) {
         const windowEnd = Math.min(
           audioBuffer.length,
           Math.floor((audioStartSec + nextScript.durationSec) * audioBuffer.sampleRate)
@@ -934,12 +1441,19 @@ export function VideoGeneratorModal({
         await handleAutoGenerateAudio(nextScript, resolvedTopic, true);
       }
 
-      // 5. Auto-direct matching 9:16 background visuals from the transcript + scenes
-      const bgPlan = await handleGenerateVisualPlan(nextBrief, nextScript.scenes, true);
-
-      const summary = isAr
-        ? `تمت الأتمتة: ${activeTopicLabel} + ملخص + 4 مشاهد + خلفية (${bgPlan.title}) + صوت متزامن${offline ? ' (مسودة محلية)' : ''}.`
-        : `Automated: ${activeTopicLabel} + brief + 4 scenes + 9:16 BG (${bgPlan.title}) + synced audio${offline ? ' (offline draft)' : ''}.`;
+      // 5. Use real campaign/uploaded media instead of generating AI backgrounds when available
+      let summary: string;
+      if (mediaFirst || ((hasCampaignMedia || Boolean(bgMediaEl)) && !preferAiWithMedia)) {
+        setVisualPlan(null);
+        summary = isAr
+          ? `تم البناء من وسائطك الحقيقية (بدون ذكاء اصطناعي): ${activeTopicLabel} + 4 مشاهد + صوت متزامن.`
+          : `Automated from your real media (no AI used): ${activeTopicLabel} + 4 scenes + synced audio.`;
+      } else {
+        const bgPlan = await handleGenerateVisualPlan(nextBrief, nextScript.scenes, true);
+        summary = isAr
+          ? `تمت الأتمتة: ${activeTopicLabel} + ملخص + 4 مشاهد + خلفية (${bgPlan.title}) + صوت متزامن${offline ? ' (مسودة محلية)' : ''}.`
+          : `Automated: ${activeTopicLabel} + brief + 4 scenes + 9:16 BG (${bgPlan.title}) + synced audio${offline ? ' (offline draft)' : ''}.`;
+      }
       setAutoStatusNote(summary);
       onNotify(summary, 'success');
     } catch (err) {
@@ -1098,7 +1612,7 @@ export function VideoGeneratorModal({
   }
 
   async function handleRenderVideo() {
-    if (!neutrality.ok) {
+    if (!skipStoryboardScenes && !neutrality.ok) {
       setRenderError(neutrality.logMessage);
       return;
     }
@@ -1118,8 +1632,39 @@ export function VideoGeneratorModal({
     }
 
     try {
-      const width = quality === '1080p' ? 1080 : 720;
-      const height = quality === '1080p' ? 1920 : 1280;
+      const effectiveMode: ExportAspectMode =
+        bgMediaKind === 'video' ? exportFormat : 'vertical_9_16';
+      const origBlob = bgSourceBlobRef.current;
+      const canPassThroughOriginal =
+        bgMediaKind === 'video' &&
+        skipStoryboardScenes &&
+        effectiveMode === 'original' &&
+        bgDim === 0 &&
+        audioSourceKind !== 'uploaded' &&
+        Boolean(origBlob);
+
+      if (canPassThroughOriginal && origBlob) {
+        const ext = inferVideoFileExtension(origBlob.type || bgMediaName);
+        const nextUrl = URL.createObjectURL(origBlob);
+        setRenderedBlob(origBlob);
+        setRenderedExt(ext);
+        setVideoUrl(nextUrl);
+        setRenderProgress(1);
+        onNotify(
+          isAr
+            ? `تم الاحتفاظ بالفيديو بصيغته الأصلية (${ext}) مع الصوت!`
+            : `Kept original video format (${ext}) with original audio!`,
+          'success'
+        );
+        return;
+      }
+
+      const { width, height } = resolveVideoExportDimensions({
+        mode: effectiveMode,
+        quality,
+        sourceWidth: bgVideoDims?.width,
+        sourceHeight: bgVideoDims?.height,
+      });
       const blob = await renderReelToWebm(script, {
         width,
         height,
@@ -1132,18 +1677,22 @@ export function VideoGeneratorModal({
         audioVolume,
         waveformPeaks,
         backgroundMedia: bgMediaEl,
+        backgroundMediaList: activeBgMediaList,
         backgroundDim: bgDim,
         backgroundPlan: visualPlan,
         backgroundPlanDim: visualPlanDim,
+        skipStoryboardScenes,
+        mediaFit: effectiveMode === 'original' ? 'contain' : 'cover',
       });
 
       const nextUrl = URL.createObjectURL(blob);
       setRenderedBlob(blob);
+      setRenderedExt('.webm');
       setVideoUrl(nextUrl);
       onNotify(
         isAr
-          ? `تم تصدير الفيديو العمودي (${width}×${height})${audioBuffer ? ' مع الصوت' : ''}!`
-          : `Rendered ${width}×${height} vertical WebM${audioBuffer ? ' with synced audio' : ''}!`,
+          ? `تم تصدير الفيديو (${width}×${height})${audioBuffer ? ' مع الصوت' : ''}!`
+          : `Rendered ${width}×${height} ${effectiveMode === 'original' ? 'original-aspect ' : 'vertical '}WebM${audioBuffer ? ' with synced audio' : ''}!`,
         'success'
       );
     } catch (err) {
@@ -1162,13 +1711,15 @@ export function VideoGeneratorModal({
   function handleDownloadVideo() {
     if (!videoUrl) return;
     const slug = (initialClip?.id ?? `clipflow-${topic}`).replace(/[^a-zA-Z0-9_-]/g, '');
+    const suffix = useOriginalFormat ? 'original' : '9x16';
+    const filename = `${slug}-${suffix}${renderedExt}`;
     const a = document.createElement('a');
     a.href = videoUrl;
-    a.download = `${slug}-9x16.webm`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    onNotify(isAr ? `تم تحميل ${slug}-9x16.webm` : `Downloaded ${slug}-9x16.webm`, 'success');
+    onNotify(isAr ? `تم تحميل ${filename}` : `Downloaded ${filename}`, 'success');
   }
 
   async function handleExportPostPack() {
@@ -1409,37 +1960,73 @@ export function VideoGeneratorModal({
             })()}
 
             {/* 1-Click Full Studio Automation Card */}
-            <div className="rounded-xl border border-[#E8590C]/35 bg-[#E8590C]/[0.05] dark:bg-[#E8590C]/[0.09] p-3.5 space-y-2.5">
+            <div className={`rounded-xl border p-3.5 space-y-2.5 ${
+              hasCampaignMedia && !preferAiWithMedia
+                ? 'border-emerald-500/35 bg-emerald-50/60 dark:bg-emerald-950/20'
+                : 'border-[#E8590C]/35 bg-[#E8590C]/[0.05] dark:bg-[#E8590C]/[0.09]'
+            }`}>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-bold text-neutral-900 dark:text-neutral-50 inline-flex items-center gap-1.5">
-                    <Wand2 className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
-                    {isAr ? 'أتمتة الاستوديو بالكامل (4 خطوات)' : 'Automate All 4 Steps'}
+                    {hasCampaignMedia && !preferAiWithMedia ? (
+                      <Video className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" aria-hidden="true" />
+                    ) : (
+                      <Wand2 className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+                    )}
+                    {skipStoryboardScenes
+                      ? isAr
+                        ? 'فيديو بصوت أصلي (بدون مشاهد الستوري بورد)'
+                        : 'Original Video with Audio (No Storyboard Scenes)'
+                      : hasCampaignMedia && !preferAiWithMedia
+                        ? isAr
+                          ? 'بناء الفيديو من وسائط الحملة (بدون AI)'
+                          : 'Build Video from Campaign Media (No AI)'
+                        : isAr
+                          ? 'أتمتة الاستوديو بالكامل (4 خطوات)'
+                          : 'Automate All 4 Steps'}
                   </div>
                   <p className="text-[11px] text-neutral-600 dark:text-neutral-400 mt-0.5">
-                    {isAr
-                      ? 'يضبط التركيز على الموضوع، يكتب ملخص النقاش، يولّد 4 مشاهد محايدة، ويصنع صوت وموجة متزامنة بنقرة واحدة.'
-                      : 'Auto-picks Topic focus, drafts Debate brief, builds 4 balanced Storyboard scenes, and generates synced studio audio & waveform.'}
+                    {skipStoryboardScenes
+                      ? isAr
+                        ? 'الفيديو المختار يحتوي على صوت بالفعل، لذلك تم تعطيل مشاهد الستوري بورد والاحتفاظ بالصوت الأصلي.'
+                        : 'The loaded video already contains audio, so Storyboard scenes are skipped and the original audio is kept.'
+                      : hasCampaignMedia && !preferAiWithMedia
+                        ? isAr
+                          ? 'يستخدم فيديوهات أو صور الحملة مع مشاهد محلية متوازنة وصوت متزامن دون استدعاء الذكاء الاصطناعي.'
+                          : 'Uses your fetched campaign videos/photos with local balanced scenes and synced studio audio — no AI used.'
+                        : isAr
+                          ? 'يضبط التركيز على الموضوع، يكتب ملخص النقاش، يولّد 4 مشاهد محايدة، ويصنع صوت وموجة متزامنة بنقرة واحدة.'
+                          : 'Auto-picks Topic focus, drafts Debate brief, builds 4 balanced Storyboard scenes, and generates synced studio audio & waveform.'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleAutoBuildAll}
                   disabled={autoRunning || generatingScript || synthesizingAudio}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] disabled:opacity-60 text-white text-xs font-semibold shrink-0 cursor-pointer"
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg disabled:opacity-60 text-white text-xs font-semibold shrink-0 cursor-pointer ${
+                    hasCampaignMedia && !preferAiWithMedia
+                      ? 'bg-emerald-700 hover:bg-emerald-800'
+                      : 'bg-[#E8590C] hover:bg-[#D04E09]'
+                  }`}
                 >
                   {autoRunning ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : hasCampaignMedia && !preferAiWithMedia ? (
+                    <Video className="w-3.5 h-3.5" aria-hidden="true" />
                   ) : (
                     <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
                   {autoRunning
                     ? isAr
-                      ? 'جاري الأتمتة...'
-                      : 'Automating...'
-                    : isAr
-                      ? 'أتمتة الكل'
-                      : 'Auto-fill All'}
+                      ? 'جاري البناء...'
+                      : 'Building...'
+                    : hasCampaignMedia && !preferAiWithMedia
+                      ? isAr
+                        ? 'بناء من الوسائط'
+                        : 'Build from Media'
+                      : isAr
+                        ? 'أتمتة الكل'
+                        : 'Auto-fill All'}
                 </button>
               </div>
 
@@ -1554,9 +2141,35 @@ export function VideoGeneratorModal({
                   onChange={(e) => setQuality(e.target.value as '720p' | '1080p')}
                   className="w-full px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#0D0E10] text-xs font-mono text-neutral-900 dark:text-neutral-100"
                 >
-                  <option value="720p">720×1280</option>
-                  <option value="1080p">1080×1920</option>
+                  <option value="720p">{useOriginalFormat ? 'Original (720p)' : '720×1280'}</option>
+                  <option value="1080p">{useOriginalFormat ? 'Original (1080p)' : '1080×1920'}</option>
                 </select>
+                {bgMediaKind === 'video' && (
+                  <div className="mt-1.5 flex items-center gap-1 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('original')}
+                      className={`px-2 py-0.5 rounded border font-semibold cursor-pointer ${
+                        exportFormat === 'original'
+                          ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                          : 'border-neutral-200 dark:border-neutral-700 text-neutral-500'
+                      }`}
+                    >
+                      {isAr ? 'الأصلي' : 'Original'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExportFormat('vertical_9_16')}
+                      className={`px-2 py-0.5 rounded border font-semibold cursor-pointer ${
+                        exportFormat === 'vertical_9_16'
+                          ? 'border-[#E8590C] bg-[#E8590C]/10 text-[#E8590C]'
+                          : 'border-neutral-200 dark:border-neutral-700 text-neutral-500'
+                      }`}
+                    >
+                      9:16
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1588,11 +2201,86 @@ export function VideoGeneratorModal({
               </div>
             </div>
 
-            {/* AI Transcript-to-9:16 Background Visual Generator */}
-            <div className="rounded-xl border border-[#E8590C]/30 bg-[#E8590C]/[0.04] dark:bg-[#E8590C]/[0.07] p-3 space-y-2.5">
+            {/* Media-first notice & optional AI Transcript-to-9:16 Background Visual Generator */}
+            {hasCampaignMedia && (
+              <div className="rounded-xl border border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-950/25 p-3 space-y-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    {sourceRefs.directVideos.length > 0 ? (
+                      <Video className="w-4 h-4 text-emerald-700 dark:text-emerald-300 shrink-0 mt-0.5" aria-hidden="true" />
+                    ) : (
+                      <ImageIcon className="w-4 h-4 text-emerald-700 dark:text-emerald-300 shrink-0 mt-0.5" aria-hidden="true" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-emerald-900 dark:text-emerald-100">
+                        {preferAiWithMedia
+                          ? isAr
+                            ? 'تم تفعيل وضع الذكاء الاصطناعي يدوياً'
+                            : 'AI override enabled for this Reel'
+                          : isAr
+                            ? `يتم استخدام ${sourceRefs.directImages.length > 0 ? `${sourceRefs.directImages.length} صورة` : ''}${sourceRefs.directImages.length > 0 && sourceRefs.directVideos.length > 0 ? ' و ' : ''}${sourceRefs.directVideos.length > 0 ? `${sourceRefs.directVideos.length} فيديو` : ''} من الحملة بدلاً من الذكاء الاصطناعي`
+                            : `Using ${[
+                                sourceRefs.directImages.length > 0
+                                  ? `${sourceRefs.directImages.length} campaign photo${sourceRefs.directImages.length === 1 ? '' : 's'}`
+                                  : '',
+                                sourceRefs.directVideos.length > 0
+                                  ? `${sourceRefs.directVideos.length} video${sourceRefs.directVideos.length === 1 ? '' : 's'}`
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' & ')} instead of AI`}
+                      </div>
+                      <div className="text-[11px] text-emerald-800/80 dark:text-emerald-200/80">
+                        {preferAiWithMedia
+                          ? isAr
+                            ? 'سيُستخدم الذكاء الاصطناعي لكتابة السيناريو وتوليد الخلفية. يمكنك العودة إلى وسائط الحملة فقط في أي وقت.'
+                            : 'AI will draft the script and background visuals. Switch back to campaign media anytime.'
+                          : isAr
+                            ? 'تُبنى المشاهد والخلفية مباشرة من وسائط حملتك الأصلية دون استدعاء الذكاء الاصطناعي.'
+                            : 'Scripts and 9:16 backgrounds use your fetched campaign media directly without calling AI.'}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPreferAiWithMedia((prev) => !prev)}
+                    className="px-2.5 py-1.5 rounded-lg border border-emerald-600/35 bg-white dark:bg-[#15171A] text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/50 text-[11px] font-semibold cursor-pointer shrink-0"
+                  >
+                    {preferAiWithMedia
+                      ? isAr
+                        ? 'استخدام الوسائط فقط'
+                        : 'Use media only'
+                      : isAr
+                        ? 'استخدام الذكاء الاصطناعي بدلاً من ذلك'
+                        : 'Use AI instead'}
+                  </button>
+                </div>
+                {campaignImageEls.length >= 2 && bgMediaKind !== 'video' && (
+                  <label className="inline-flex items-center gap-2 text-[11px] font-medium text-emerald-900 dark:text-emerald-200 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={cycleCampaignPhotos}
+                      onChange={(e) => setCycleCampaignPhotos(e.target.checked)}
+                      className="rounded border-emerald-500/50 text-emerald-600 focus:ring-emerald-500"
+                    />
+                    {isAr
+                      ? `تبديل جميع الصور (${campaignImageEls.length}) عبر المشاهد مع تقريب هادئ`
+                      : `Cycle all ${campaignImageEls.length} photos across scenes`}
+                  </label>
+                )}
+              </div>
+            )}
+
+            <div className={`rounded-xl border p-3 space-y-2.5 ${
+              hasCampaignMedia && !preferAiWithMedia
+                ? 'border-neutral-200 dark:border-neutral-800 bg-neutral-50/60 dark:bg-neutral-900/40'
+                : 'border-[#E8590C]/30 bg-[#E8590C]/[0.04] dark:bg-[#E8590C]/[0.07]'
+            }`}>
               <div className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-2">
                 <div className="flex items-start gap-2 min-w-0 flex-1">
-                  <Sparkles className="w-4 h-4 text-[#E8590C] shrink-0 mt-0.5" aria-hidden="true" />
+                  <Sparkles className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    hasCampaignMedia && !preferAiWithMedia ? 'text-neutral-500' : 'text-[#E8590C]'
+                  }`} aria-hidden="true" />
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
                       {isAr
@@ -1611,7 +2299,11 @@ export function VideoGeneratorModal({
                     type="button"
                     onClick={() => void handleGenerateVisualPlan()}
                     disabled={generatingVisualPlan}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg disabled:opacity-60 text-xs font-semibold cursor-pointer ${
+                      hasCampaignMedia && !preferAiWithMedia
+                        ? 'border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800'
+                        : 'bg-[#E8590C] hover:bg-[#D04E09] text-white'
+                    }`}
                   >
                     {generatingVisualPlan ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
@@ -1626,9 +2318,13 @@ export function VideoGeneratorModal({
                         ? isAr
                           ? 'إعادة التصميم'
                           : 'Regenerate BG'
-                        : isAr
-                          ? 'توليد خلفية 9:16'
-                          : 'Generate 9:16 BG'}
+                        : hasCampaignMedia && !preferAiWithMedia
+                          ? isAr
+                            ? 'خلفية ذكاء اصطناعي بدلاً من ذلك'
+                            : 'Use AI BG instead'
+                          : isAr
+                            ? 'توليد خلفية 9:16'
+                            : 'Generate 9:16 BG'}
                   </button>
                   {visualPlan && (
                     <button
@@ -1823,6 +2519,185 @@ export function VideoGeneratorModal({
                 </p>
               )}
 
+              {(sourceRefs.directVideos.length > 0 ||
+                sourceRefs.directImages.length > 0 ||
+                sourceRefs.docs.length > 0 ||
+                sourceRefs.requiredFootage.length > 0 ||
+                sourceRefs.videos.some((v) => !isDirectRenderableVideoUrl(v.url))) && (
+                <div className="pt-2 border-t border-neutral-200/70 dark:border-neutral-800 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-neutral-600 dark:text-neutral-400">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{isAr ? 'من مراجع الحملة' : 'From campaign references'}</span>
+                      {sourceRefs.requiredFootage.length > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[10px] font-semibold">
+                          {isAr
+                            ? `${sourceRefs.requiredFootage.length} مقاطع مطلوبة`
+                            : `${sourceRefs.requiredFootage.length} footage required`}
+                        </span>
+                      )}
+                    </span>
+                    {bgLoadingUrl && (
+                      <span className="inline-flex items-center gap-1 text-[#C2410C] dark:text-[#FB923C]">
+                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                        {isAr ? 'جاري التحميل...' : 'Loading...'}
+                      </span>
+                    )}
+                  </div>
+
+                  {(sourceRefs.directVideos.length > 0 || sourceRefs.directImages.length > 0) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {sourceRefs.directVideos.slice(0, 4).map((item) => {
+                        const active = bgMediaUrl === item.url;
+                        const isReq = Boolean(item.isSourceFootage || isSourceFootageRequired(item.title, item.url));
+                        const canDl = isDownloadableReferenceUrl(item.url);
+                        return (
+                          <div key={item.url} className="inline-flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => void loadRemoteBackgroundRef(item, { manual: true })}
+                              disabled={bgLoadingUrl === item.url}
+                              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium max-w-[190px] cursor-pointer transition-colors ${
+                                active
+                                  ? 'border-[#E8590C] bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C]'
+                                  : isReq
+                                    ? 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200 hover:border-amber-500'
+                                    : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-300 hover:border-neutral-400'
+                              }`}
+                            >
+                              <Video className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span dir="auto" className="bidi-text truncate">
+                                {item.title}
+                              </span>
+                            </button>
+                            {canDl && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDownloadRefAsset(item)}
+                                disabled={downloadingRefUrl === item.url}
+                                title={isAr ? 'تحميل ملف الفيديو للتحرير' : 'Download video for editing'}
+                                aria-label={`Download ${item.title}`}
+                                className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-[#C2410C] dark:text-[#FB923C] hover:bg-[#E8590C]/10 disabled:opacity-50 cursor-pointer"
+                              >
+                                {downloadingRefUrl === item.url ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Download className="w-3 h-3" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {sourceRefs.directImages.slice(0, 6).map((item) => {
+                        const active = bgMediaUrl === item.url;
+                        return (
+                          <button
+                            key={item.url}
+                            type="button"
+                            onClick={() => void loadRemoteBackgroundRef(item, { manual: true })}
+                            disabled={bgLoadingUrl === item.url}
+                            title={item.title}
+                            className={`inline-flex items-center gap-1.5 p-1 pe-2 rounded-lg border text-[11px] font-medium max-w-[180px] cursor-pointer transition-colors ${
+                              active
+                                ? 'border-[#E8590C] bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C]'
+                                : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-300 hover:border-neutral-400'
+                            }`}
+                          >
+                            <img
+                              src={buildReferenceProxyUrl(item.url)}
+                              alt={item.title}
+                              className="w-6 h-6 rounded object-cover shrink-0 bg-neutral-200 dark:bg-neutral-800"
+                              onError={(ev) => {
+                                (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                              }}
+                            />
+                            <span dir="auto" className="bidi-text truncate">
+                              {item.title}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {(sourceRefs.docs.length > 0 ||
+                    sourceRefs.videos.some((v) => !isDirectRenderableVideoUrl(v.url))) && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {sourceRefs.videos
+                        .filter((v) => !isDirectRenderableVideoUrl(v.url))
+                        .slice(0, 3)
+                        .map((item) => {
+                          const isReq = Boolean(item.isSourceFootage || isSourceFootageRequired(item.title, item.url));
+                          return (
+                            <a
+                              key={item.url}
+                              href={item.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] hover:text-[#E8590C] max-w-[210px] ${
+                                isReq
+                                  ? 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200 font-semibold'
+                                  : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-600 dark:text-neutral-400'
+                              }`}
+                            >
+                              <Video className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              <span dir="auto" className="bidi-text truncate">
+                                {item.title}
+                              </span>
+                              {isReq && (
+                                <span className="shrink-0 opacity-80">
+                                  ({isAr ? 'افتح للتحميل' : 'Open'})
+                                </span>
+                              )}
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-70" aria-hidden="true" />
+                            </a>
+                          );
+                        })}
+                      {sourceRefs.docs.slice(0, 3).map((item) => {
+                        const isReq = Boolean(item.isSourceFootage || isSourceFootageRequired(item.title, item.url));
+                        const canDl = isDownloadableReferenceUrl(item.url);
+                        return (
+                          <div key={item.url} className="inline-flex items-center gap-0.5">
+                            <a
+                              href={item.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] hover:text-[#E8590C] max-w-[190px] ${
+                                isReq
+                                  ? 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200 font-semibold'
+                                  : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-600 dark:text-neutral-400'
+                              }`}
+                            >
+                              <FileText className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              <span dir="auto" className="bidi-text truncate">
+                                {item.title}
+                              </span>
+                              <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-70" aria-hidden="true" />
+                            </a>
+                            {canDl && (
+                              <button
+                                type="button"
+                                onClick={() => void handleDownloadRefAsset(item)}
+                                disabled={downloadingRefUrl === item.url}
+                                aria-label={`Download ${item.title}`}
+                                title={isAr ? 'تحميل الملف' : 'Download file'}
+                                className="p-1 rounded border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-[#C2410C] dark:text-[#FB923C] hover:bg-[#E8590C]/10 disabled:opacity-50 cursor-pointer"
+                              >
+                                {downloadingRefUrl === item.url ? (
+                                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                ) : (
+                                  <Download className="w-2.5 h-2.5" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {bgMediaEl && bgObjectUrl && (
                 <div className="flex flex-wrap items-center gap-3 pt-1.5 border-t border-neutral-200/70 dark:border-neutral-800">
                   <div className="w-9 h-14 rounded-md overflow-hidden border border-neutral-300 dark:border-neutral-700 bg-black shrink-0">
@@ -1841,13 +2716,24 @@ export function VideoGeneratorModal({
                     </div>
                     <input
                       type="range"
-                      min={0.2}
+                      min={skipStoryboardScenes ? 0 : 0.2}
                       max={0.8}
                       step={0.05}
                       value={bgDim}
                       onChange={(e) => setBgDim(Number(e.target.value))}
                       className="w-full accent-[#E8590C]"
                     />
+                    {bgMediaKind === 'video' && (checkingVideoAudio || videoHasAudio) && (
+                      <div className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        {checkingVideoAudio
+                          ? isAr
+                            ? 'جاري فحص الصوت داخل الفيديو...'
+                            : 'Checking video for embedded audio...'
+                          : isAr
+                            ? 'تم اكتشاف صوت أصلي داخل الفيديو'
+                            : 'Original audio detected in video'}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1885,24 +2771,40 @@ export function VideoGeneratorModal({
                 <button
                   type="button"
                   onClick={handleGenerateScript}
-                  disabled={generatingScript}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:opacity-90 disabled:opacity-60 text-xs font-semibold cursor-pointer"
+                  disabled={generatingScript || skipStoryboardScenes}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed text-xs font-semibold cursor-pointer"
                 >
                   {generatingScript ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                   ) : (
                     <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
-                  {generatingScript
+                  {skipStoryboardScenes
                     ? isAr
-                      ? 'جاري التوليد...'
-                      : 'Generating script...'
-                    : isAr
-                      ? 'توليد المشاهد (AI)'
-                      : 'Generate Storyboard Scenes'}
+                      ? 'تم تخطي المشاهد (الفيديو يحتوي على صوت)'
+                      : 'Scenes Skipped (Video Has Audio)'
+                    : generatingScript
+                      ? isAr
+                        ? 'جاري التوليد...'
+                        : 'Generating script...'
+                      : hasCampaignMedia && !preferAiWithMedia
+                        ? isAr
+                          ? 'بناء مشاهد محلية (بدون AI)'
+                          : 'Build Local Scenes (No AI)'
+                        : isAr
+                          ? 'توليد المشاهد (AI)'
+                          : 'Generate Storyboard Scenes'}
                 </button>
               </div>
             </div>
+
+            {usedMediaFirstScript && (
+              <div className="rounded-lg border border-emerald-300/80 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/30 px-3 py-2 text-[11px] text-emerald-900 dark:text-emerald-200">
+                {isAr
+                  ? 'تم بناء المشاهد محلياً لترافق وسائط حملتك الحقيقية دون استخدام الذكاء الاصطناعي.'
+                  : 'Built balanced scenes locally to pair with your campaign media — no AI was used.'}
+              </div>
+            )}
 
             {usedOfflineDraft && (
               <div className="rounded-lg border border-amber-300/70 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-300">
@@ -2054,6 +2956,11 @@ export function VideoGeneratorModal({
                           ({isAr ? 'مولّد تلقائياً' : 'auto bed'})
                         </span>
                       )}
+                      {audioSourceKind === 'video' && (
+                        <span className="ms-1.5 text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold">
+                          ({isAr ? 'صوت الفيديو الأصلي' : 'video audio'})
+                        </span>
+                      )}
                     </span>
                     <span dir="ltr" className="shrink-0">
                       {audioBuffer.duration.toFixed(1)}s
@@ -2128,74 +3035,130 @@ export function VideoGeneratorModal({
               )}
             </div>
 
-            {/* Editable Storyboard Scenes */}
+            {/* Editable Storyboard Scenes (automatically skipped for videos that already have audio) */}
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
-                  {isAr ? 'مشاهد الستوري بورد (قابلة للتعديل)' : 'Storyboard scenes (editable)'}
+                  {skipStoryboardScenes
+                    ? isAr
+                      ? 'مشاهد الستوري بورد (معطلة لهذا الفيديو)'
+                      : 'Storyboard scenes (skipped for this video)'
+                    : isAr
+                      ? 'مشاهد الستوري بورد (قابلة للتعديل)'
+                      : 'Storyboard scenes (editable)'}
                 </span>
-                <span dir="ltr" className="text-[11px] font-mono text-neutral-500">
-                  {script.durationSec}s
-                </span>
+                <div className="flex items-center gap-2">
+                  {bgMediaKind === 'video' && videoHasAudio && forceStoryboardOnVideoAudio && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForceStoryboardOnVideoAudio(false);
+                        setBgDim(0);
+                      }}
+                      className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                    >
+                      {isAr ? 'تخطي المشاهد (صوت أصلي)' : 'Skip scenes (use video audio)'}
+                    </button>
+                  )}
+                  <span dir="ltr" className="text-[11px] font-mono text-neutral-500">
+                    {script.durationSec}s
+                  </span>
+                </div>
               </div>
 
-              <div>
-                <label className="block text-[11px] font-medium text-neutral-500 mb-1">
-                  {isAr ? 'شريط الهوك العلوي (0–2.5ث)' : 'Top Hook Banner (0–2.5s)'}
-                </label>
-                <input
-                  type="text"
-                  dir="auto"
-                  value={script.hook}
-                  onChange={(e) =>
-                    setScript((prev) => ({ ...prev, hook: e.target.value }))
-                  }
-                  className="bidi-text w-full px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#0D0E10] text-xs text-neutral-900 dark:text-neutral-100"
-                />
-              </div>
-
-              <div className="space-y-2">
-                {script.scenes.map((scene, idx) => (
-                  <div
-                    key={`${scene.role}-${idx}`}
-                    className="rounded-lg border border-neutral-200 dark:border-neutral-800 p-2.5 bg-neutral-50/50 dark:bg-[#0D0E10]/50 space-y-1.5"
+              {skipStoryboardScenes ? (
+                <div className="rounded-xl border border-emerald-300/80 dark:border-emerald-800/70 bg-emerald-50/75 dark:bg-emerald-950/30 p-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <Volume2 className="w-4 h-4 text-emerald-700 dark:text-emerald-400 mt-0.5 shrink-0" aria-hidden="true" />
+                    <p className="text-[11px] text-emerald-900 dark:text-emerald-200 leading-relaxed">
+                      {isAr
+                        ? 'هذا الفيديو يحتوي بالفعل على مسار صوتي، لذلك تم تخطي شريط الهوك ومشاهد الستوري بورد للحفاظ على نظافة الفيديو وصوته الأصلي.'
+                        : 'This video already has an audio track, so the hook banner and Storyboard scenes are disabled to keep the video clean with its original audio.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForceStoryboardOnVideoAudio(true);
+                      setBgDim((prev) => (prev < 0.25 ? 0.35 : prev));
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-emerald-400/70 dark:border-emerald-700 bg-white dark:bg-[#15171A] text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-50 dark:hover:bg-emerald-900/40 shrink-0 cursor-pointer"
                   >
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-semibold text-neutral-800 dark:text-neutral-200">
-                        {scene.label}
-                      </span>
-                      <span dir="ltr" className="font-mono text-neutral-500 tabular-nums">
-                        {scene.startSec}s–{scene.endSec}s
-                      </span>
-                    </div>
+                    {isAr ? 'استخدام المشاهد على أي حال' : 'Use scenes anyway'}
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-[11px] font-medium text-neutral-500 mb-1">
+                      {isAr ? 'شريط الهوك العلوي (0–2.5ث)' : 'Top Hook Banner (0–2.5s)'}
+                    </label>
                     <input
                       type="text"
                       dir="auto"
-                      value={scene.caption}
-                      onChange={(e) => updateSceneCaption(idx, e.target.value)}
-                      className="bidi-text w-full px-2.5 py-1.5 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-xs text-neutral-900 dark:text-neutral-100"
+                      value={script.hook}
+                      onChange={(e) =>
+                        setScript((prev) => ({ ...prev, hook: e.target.value }))
+                      }
+                      className="bidi-text w-full px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#0D0E10] text-xs text-neutral-900 dark:text-neutral-100"
                     />
                   </div>
-                ))}
-              </div>
+
+                  <div className="space-y-2">
+                    {script.scenes.map((scene, idx) => (
+                      <div
+                        key={`${scene.role}-${idx}`}
+                        className="rounded-lg border border-neutral-200 dark:border-neutral-800 p-2.5 bg-neutral-50/50 dark:bg-[#0D0E10]/50 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-neutral-800 dark:text-neutral-200">
+                            {scene.label}
+                          </span>
+                          <span dir="ltr" className="font-mono text-neutral-500 tabular-nums">
+                            {scene.startSec}s–{scene.endSec}s
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          dir="auto"
+                          value={scene.caption}
+                          onChange={(e) => updateSceneCaption(idx, e.target.value)}
+                          className="bidi-text w-full px-2.5 py-1.5 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-xs text-neutral-900 dark:text-neutral-100"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
 
-            <div
-              className={`rounded-lg px-3 py-2 text-xs flex items-center gap-2 ${
-                neutrality.ok
-                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
-                  : 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
-              }`}
-            >
-              {neutrality.ok ? (
+            {skipStoryboardScenes ? (
+              <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300">
                 <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              ) : (
-                <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-              )}
-              <span dir="auto" className="bidi-text font-medium">
-                {neutrality.logMessage}
-              </span>
-            </div>
+                <span className="font-medium">
+                  {isAr
+                    ? 'وضع الفيديو الأصلي — يتم التصدير بدون نصوص الستوري بورد مع الاحتفاظ بالصوت.'
+                    : 'Original video mode — exporting cleanly without Storyboard overlays.'}
+                </span>
+              </div>
+            ) : (
+              <div
+                className={`rounded-lg px-3 py-2 text-xs flex items-center gap-2 ${
+                  neutrality.ok
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                    : 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
+                }`}
+              >
+                {neutrality.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                )}
+                <span dir="auto" className="bidi-text font-medium">
+                  {neutrality.logMessage}
+                </span>
+              </div>
+            )}
 
             {renderError && (
               <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
@@ -2205,7 +3168,12 @@ export function VideoGeneratorModal({
           </div>
 
           <div className="lg:col-span-5 lg:sticky lg:top-0 self-start flex flex-col items-center gap-3">
-            <div className="w-full max-w-[270px] aspect-[9/16] rounded-2xl overflow-hidden border border-neutral-200 dark:border-neutral-800 bg-[#0B1020] shadow-md">
+            <div
+              className={`w-full rounded-2xl overflow-hidden border border-neutral-200 dark:border-neutral-800 bg-[#0B1020] shadow-md ${
+                isLandscapePreview ? 'max-w-full' : 'max-w-[270px]'
+              }`}
+              style={{ aspectRatio: `${previewDims.width} / ${previewDims.height}` }}
+            >
               {videoUrl ? (
                 <video
                   src={videoUrl}
@@ -2213,13 +3181,13 @@ export function VideoGeneratorModal({
                   autoPlay
                   loop
                   playsInline
-                  className="w-full h-full object-cover"
+                  className={`w-full h-full ${useOriginalFormat ? 'object-contain' : 'object-cover'}`}
                 />
               ) : (
                 <canvas
                   ref={previewCanvasRef}
-                  width={360}
-                  height={640}
+                  width={previewDims.width}
+                  height={previewDims.height}
                   className="w-full h-full block"
                 />
               )}
@@ -2230,13 +3198,17 @@ export function VideoGeneratorModal({
                 ? isAr
                   ? 'الفيديو جاهز — عاينه أعلاه أو اضغط تحميل.'
                   : 'Rendered video ready — preview above or click Download.'
-                : audioBuffer
+                : useOriginalFormat && bgVideoDims
                   ? isAr
-                    ? 'معاينة مباشرة مع موجة صوتية متزامنة وجاهزة للتصدير'
-                    : 'Live 9:16 preview synced to your audio waveform'
-                  : isAr
-                    ? 'معاينة 9:16 مباشرة (اضغط "أتمتة الكل" لتوليد الصوت والمشاهد)'
-                    : 'Live 9:16 canvas preview (click Auto-fill All to sync audio & scenes)'}
+                    ? `معاينة بالصيغة الأصلية (${bgVideoDims.width}×${bgVideoDims.height})`
+                    : `Live preview in original format (${bgVideoDims.width}×${bgVideoDims.height})`
+                  : audioBuffer
+                    ? isAr
+                      ? 'معاينة مباشرة مع موجة صوتية متزامنة وجاهزة للتصدير'
+                      : 'Live 9:16 preview synced to your audio waveform'
+                    : isAr
+                      ? 'معاينة 9:16 مباشرة (اضغط "أتمتة الكل" لتوليد الصوت والمشاهد)'
+                      : 'Live 9:16 canvas preview (click Auto-fill All to sync audio & scenes)'}
             </div>
 
             <div className="w-full max-w-[290px] flex flex-col gap-2">
@@ -2273,17 +3245,25 @@ export function VideoGeneratorModal({
                   <button
                     type="button"
                     onClick={handleRenderVideo}
-                    disabled={!neutrality.ok}
+                    disabled={!skipStoryboardScenes && !neutrality.ok}
                     className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                   >
                     <Film className="w-3.5 h-3.5" aria-hidden="true" />
-                    {audioBuffer
+                    {useOriginalFormat && skipStoryboardScenes && bgDim === 0 && audioSourceKind !== 'uploaded'
                       ? isAr
-                        ? 'تصدير مع الصوت (.webm)'
-                        : 'Render w/ Audio (.webm)'
-                      : isAr
-                        ? 'تصدير 9:16 (.webm)'
-                        : 'Render 9:16 Video (.webm)'}
+                        ? 'تجهيز الصيغة الأصلية'
+                        : 'Keep Original Format'
+                      : useOriginalFormat
+                        ? isAr
+                          ? 'تصدير بالصيغة الأصلية (.webm)'
+                          : 'Render Original (.webm)'
+                        : audioBuffer
+                          ? isAr
+                            ? 'تصدير مع الصوت (.webm)'
+                            : 'Render w/ Audio (.webm)'
+                          : isAr
+                            ? 'تصدير 9:16 (.webm)'
+                            : 'Render 9:16 Video (.webm)'}
                   </button>
                 )}
               </div>
@@ -2295,7 +3275,7 @@ export function VideoGeneratorModal({
                   className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                  {isAr ? 'تحميل .webm' : 'Download .webm'}
+                  {isAr ? `تحميل ${renderedExt}` : `Download ${renderedExt}`}
                 </button>
               )}
 

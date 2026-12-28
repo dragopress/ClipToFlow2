@@ -25,6 +25,16 @@ export interface CustomTopic {
   createdAt: string;
 }
 
+export type ReferenceMaterialKind = 'doc' | 'video' | 'image';
+
+export interface CampaignReferenceMaterial {
+  url: string;
+  kind: ReferenceMaterialKind;
+  title: string;
+  source?: 'page' | 'rules' | 'ai';
+  isSourceFootage?: boolean;
+}
+
 export interface CampaignInspection {
   title: string;
   url: string;
@@ -43,6 +53,7 @@ export interface CampaignInspection {
     labelAr?: string;
     tag?: string;
   }>;
+  referenceMaterials?: CampaignReferenceMaterial[];
 }
 
 export interface SourceItem {
@@ -210,12 +221,18 @@ export type PipelineNodeKind =
   | 'topic_finder'
   | 'moment'
   | 'hook'
+  | 'duplicate_check'
   | 'cut'
   | 'captions'
   | 'neutrality'
+  | 'campaign_check'
+  | 'approval_gate'
   | 'publish'
+  | 'cross_publish'
+  | 'submission_tracker'
   | 'comments'
   | 'doubledown'
+  | 'error_handler'
   | 'custom';
 
 export interface PipelineNode {

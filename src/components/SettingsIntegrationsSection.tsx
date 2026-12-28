@@ -44,7 +44,7 @@ interface SettingsIntegrationsSectionProps {
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
 }
 
-type ServerProviderId = 'instagram' | 'tiktok';
+type ServerProviderId = 'instagram' | 'tiktok' | 'youtube';
 
 interface ConnectedInstagramPage {
   pageId: string;
@@ -104,6 +104,16 @@ const SERVER_OAUTH_PROVIDERS: Array<{
     consoleLabel: 'TikTok Console',
     scope: 'user.info.basic',
   },
+  {
+    id: 'youtube',
+    label: 'YouTube',
+    labelAr: 'يوتيوب',
+    idLabel: 'Google OAuth Client ID',
+    envVars: ['YOUTUBE_CLIENT_ID', 'YOUTUBE_CLIENT_SECRET'],
+    consoleUrl: 'https://console.cloud.google.com/apis/credentials',
+    consoleLabel: 'Google Cloud',
+    scope: 'https://www.googleapis.com/auth/youtube.readonly openid profile',
+  },
 ];
 
 const API_KEY_FIELDS: Array<{
@@ -126,6 +136,8 @@ const ENV_TEMPLATE = [
   'INSTAGRAM_CONFIG_ID=',
   'TIKTOK_CLIENT_KEY=',
   'TIKTOK_CLIENT_SECRET=',
+  'YOUTUBE_CLIENT_ID=',
+  'YOUTUBE_CLIENT_SECRET=',
 ].join('\n');
 
 export function SettingsIntegrationsSection({
@@ -161,6 +173,7 @@ export function SettingsIntegrationsSection({
   >({
     instagram: { clientId: '', clientSecret: '', configId: '' },
     tiktok: { clientId: '', clientSecret: '', configId: '' },
+    youtube: { clientId: '', clientSecret: '', configId: '' },
   });
   const [serverError, setServerError] = useState<{ id: ServerProviderId; message: string } | null>(
     null
@@ -711,7 +724,7 @@ export function SettingsIntegrationsSection({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-xs font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-                {isAr ? 'Instagram و TikTok (مفاتيح التطبيق)' : 'Instagram & TikTok (No built-in Firebase provider)'}
+                {isAr ? 'Instagram و TikTok و YouTube (مفاتيح التطبيق)' : 'Instagram, TikTok & YouTube (OAuth Accounts)'}
               </div>
               <p className="text-[11px] text-neutral-500 dark:text-neutral-400 mt-0.5">
                 {isAr

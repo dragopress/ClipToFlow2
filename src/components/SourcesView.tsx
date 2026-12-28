@@ -8,6 +8,7 @@ import {
   GalleryHorizontalEnd,
   Link2,
   Loader2,
+  Paperclip,
   Pencil,
   Plus,
   Search,
@@ -592,6 +593,18 @@ export function SourcesView({
                         <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#15171A] border border-neutral-200 dark:border-neutral-700 text-[10px] font-mono">
                           status: {pendingAutoSource.status}
                         </span>
+                        {(pendingAutoSource.campaignRules.referenceMaterials?.length ?? 0) > 0 && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white dark:bg-[#15171A] border border-neutral-200 dark:border-neutral-700 text-[10px] font-mono">
+                            <Paperclip className="w-2.5 h-2.5" aria-hidden="true" />
+                            {pendingAutoSource.campaignRules.referenceMaterials!.length} ref
+                            {pendingAutoSource.campaignRules.referenceMaterials!.length === 1 ? '' : 's'}
+                          </span>
+                        )}
+                        {pendingAutoSource.campaignRules.referenceMaterials?.some((r) => r.isSourceFootage) && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[10px] font-semibold">
+                            Source footage req
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -768,8 +781,8 @@ export function SourcesView({
                               ? `نقاشات (${groupCount}) — استخدام الفيديوهات المتاحة لاستخراج اللحظات`
                               : `Debates (${groupCount}) — Use available videos to find moments`
                             : isAr
-                              ? `حملات (${groupCount}) — توليد فيديو عند عدم وجود فيديو`
-                              : `Campaigns (${groupCount}) — Generate video when none is available`}
+                              ? `حملات (${groupCount}) — استخدام الوسائط المتاحة أو توليد فيديو عند عدم وجودها`
+                              : `Campaigns (${groupCount}) — Use fetched media when available, or AI otherwise`}
                         </td>
                       </tr>
                     );
@@ -863,6 +876,12 @@ export function SourcesView({
                           <ShieldCheck className="w-3 h-3" aria-hidden="true" />
                           {item.campaignRules.checks.length} checks
                           {item.campaignRules.cpmUsd ? ` · $${item.campaignRules.cpmUsd.toFixed(2)} CPM` : ''}
+                          {(item.campaignRules.referenceMaterials?.length ?? 0) > 0
+                            ? ` · ${item.campaignRules.referenceMaterials!.length} ref${item.campaignRules.referenceMaterials!.length === 1 ? '' : 's'}`
+                            : ''}
+                          {item.campaignRules.referenceMaterials?.some((r) => r.isSourceFootage)
+                            ? ' · footage req'
+                            : ''}
                         </button>
                       )}
                       {(() => {
@@ -941,7 +960,15 @@ export function SourcesView({
                             type="button"
                             onClick={() => onOpenSlideshowForSource(item)}
                             aria-label={`Create slideshow for ${item.title}`}
-                            title={isAr ? 'مولّد السلايدشو 9:16' : 'Generate 9:16 slideshow'}
+                            title={
+                              workflow.hasReferenceMedia
+                                ? isAr
+                                  ? 'بناء سلايدشو من صور الحملة (بدون AI)'
+                                  : 'Build slideshow from campaign media (no AI)'
+                                : isAr
+                                  ? 'مولّد السلايدشو 9:16'
+                                  : 'Generate 9:16 slideshow'
+                            }
                             className="p-1.5 rounded-lg text-neutral-500 hover:text-[#E8590C] hover:bg-[#E8590C]/10 cursor-pointer"
                           >
                             <GalleryHorizontalEnd className="w-4 h-4" />
@@ -952,19 +979,41 @@ export function SourcesView({
                             <button
                               type="button"
                               onClick={() => onGenerateVideoForSource(item)}
-                              aria-label={`Generate AI video for ${item.title}`}
+                              aria-label={
+                                workflow.hasReferenceMedia
+                                  ? `Build video from media for ${item.title}`
+                                  : `Generate AI video for ${item.title}`
+                              }
                               title={isAr ? workflow.reasonAr : workflow.reason}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer"
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer ${
+                                workflow.hasReferenceMedia
+                                  ? 'bg-emerald-700 hover:bg-emerald-800'
+                                  : 'bg-[#E8590C] hover:bg-[#D04E09]'
+                              }`}
                             >
                               <Film className="w-3 h-3" aria-hidden="true" />
-                              {copy.aiVideo}
+                              {workflow.hasReferenceMedia
+                                ? isAr
+                                  ? 'من الوسائط'
+                                  : 'Build from Media'
+                                : copy.aiVideo}
                             </button>
                           ) : (
                             <button
                               type="button"
                               onClick={() => onGenerateVideoForSource(item)}
-                              aria-label={`Generate AI video for ${item.title}`}
-                              title={copy.generateAiVideo}
+                              aria-label={
+                                workflow.hasReferenceMedia
+                                  ? `Build video from media for ${item.title}`
+                                  : `Generate AI video for ${item.title}`
+                              }
+                              title={
+                                workflow.hasReferenceMedia
+                                  ? isAr
+                                    ? 'بناء فيديو من وسائط الحملة'
+                                    : 'Build video from campaign media'
+                                  : copy.generateAiVideo
+                              }
                               className="p-1.5 rounded-lg text-neutral-500 hover:text-[#E8590C] hover:bg-[#E8590C]/10 cursor-pointer"
                             >
                               <Film className="w-4 h-4" />

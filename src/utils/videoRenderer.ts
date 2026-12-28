@@ -21,9 +21,173 @@ export interface RenderReelOptions {
   audioVolume?: number;
   waveformPeaks?: number[] | null;
   backgroundMedia?: CanvasBackgroundMedia;
+  backgroundMediaList?: CanvasBackgroundMedia[];
   backgroundDim?: number;
   backgroundPlan?: VisualBackgroundPlan | null;
   backgroundPlanDim?: number;
+  skipStoryboardScenes?: boolean;
+  mediaFit?: 'cover' | 'contain';
+}
+
+export type ExportAspectMode = 'original' | 'vertical_9_16';
+
+/**
+ * Computes encoder-safe (even pixel) export dimensions.
+ * In 'original' mode with valid source dimensions, preserves the video's exact aspect ratio.
+ */
+export function resolveVideoExportDimensions(params: {
+  mode: ExportAspectMode;
+  quality: '720p' | '1080p';
+  sourceWidth?: number;
+  sourceHeight?: number;
+}): { width: number; height: number } {
+  const vertical =
+    params.quality === '1080p'
+      ? { width: 1080, height: 1920 }
+      : { width: 720, height: 1280 };
+  if (
+    params.mode !== 'original' ||
+    !params.sourceWidth ||
+    !params.sourceHeight ||
+    !Number.isFinite(params.sourceWidth) ||
+    !Number.isFinite(params.sourceHeight) ||
+    params.sourceWidth <= 0 ||
+    params.sourceHeight <= 0
+  ) {
+    return vertical;
+  }
+  const maxEdge = params.quality === '1080p' ? 1920 : 1280;
+  const longest = Math.max(params.sourceWidth, params.sourceHeight);
+  const scale = longest > maxEdge ? maxEdge / longest : 1;
+  const toEven = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+  return {
+    width: toEven(params.sourceWidth * scale),
+    height: toEven(params.sourceHeight * scale),
+  };
+}
+
+/**
+ * Returns the original file extension for a video MIME type or filename/URL.
+ */
+export function inferVideoFileExtension(mimeOrName: string | null | undefined): string {
+  const raw = (mimeOrName ?? '').toLowerCase().trim();
+  if (raw.includes('mp4') || raw.endsWith('.mp4')) return '.mp4';
+  if (raw.includes('quicktime') || raw.endsWith('.mov')) return '.mov';
+  if (raw.includes('x-m4v') || raw.endsWith('.m4v')) return '.m4v';
+  if (raw.includes('matroska') || raw.endsWith('.mkv')) return '.mkv';
+  if (raw.includes('msvideo') || raw.endsWith('.avi')) return '.avi';
+  if (raw.includes('ogg') || raw.endsWith('.ogv') || raw.endsWith('.ogg')) return '.ogv';
+  if (raw.includes('webm') || raw.endsWith('.webm')) return '.webm';
+  return '.webm';
+}
+
+/**
+ * Pure policy helper: skip Storyboard scenes when rendering over a video
+ * that already has its own audio track, unless the user explicitly overrides.
+ */
+export function shouldUseStoryboardScenes(params: {
+  bgMediaKind: 'image' | 'video' | null;
+  videoHasAudio: boolean;
+  forceStoryboardOverride?: boolean;
+}): boolean {
+  if (params.bgMediaKind === 'video' && params.videoHasAudio && !params.forceStoryboardOverride) {
+    return false;
+  }
+  return true;
+}
+
+const MAX_VIDEO_AUDIO_DECODE_BYTES = 60 * 1024 * 1024;
+const AUDIO_SIGNAL_THRESHOLD = 0.0001;
+
+function audioBufferHasSignal(buffer: AudioBuffer): boolean {
+  if (!buffer || buffer.numberOfChannels <= 0 || buffer.duration <= 0.05) {
+    return false;
+  }
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    const step = Math.max(1, Math.floor(data.length / 8000));
+    for (let i = 0; i < data.length; i += step) {
+      if (Math.abs(data[i]) >= AUDIO_SIGNAL_THRESHOLD) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function detectSyncVideoAudio(video: HTMLVideoElement): boolean {
+  const v = video as HTMLVideoElement & {
+    mozHasAudio?: boolean;
+    webkitAudioDecodedByteCount?: number;
+    audioTracks?: { length?: number };
+    captureStream?: () => MediaStream;
+    mozCaptureStream?: () => MediaStream;
+  };
+  if (v.mozHasAudio === true) return true;
+  if (typeof v.audioTracks?.length === 'number' && v.audioTracks.length > 0) return true;
+  if (typeof v.webkitAudioDecodedByteCount === 'number' && v.webkitAudioDecodedByteCount > 0) {
+    return true;
+  }
+  try {
+    const stream = v.captureStream?.() ?? v.mozCaptureStream?.();
+    if (stream && stream.getAudioTracks().length > 0) {
+      return true;
+    }
+  } catch {
+    // ignore cross-origin or browser-specific captureStream errors
+  }
+  return false;
+}
+
+/**
+ * Reliably checks whether a loaded background video already contains an audio track.
+ * When a Blob/File is available (<= 60 MB), decodes its audio track via Web Audio so the
+ * original audio can also be preserved seamlessly during WebM export and waveform display.
+ */
+export async function probeVideoAudioTrack(
+  video: HTMLVideoElement,
+  sourceBlob?: Blob | null
+): Promise<{ hasAudio: boolean; audioBuffer: AudioBuffer | null }> {
+  if (
+    sourceBlob &&
+    sourceBlob.size > 0 &&
+    sourceBlob.size <= MAX_VIDEO_AUDIO_DECODE_BYTES &&
+    typeof window !== 'undefined'
+  ) {
+    const AudioCtxCtor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtxCtor) {
+      let ctx: AudioContext | null = null;
+      try {
+        const arrayBuf = await sourceBlob.arrayBuffer();
+        ctx = new AudioCtxCtor();
+        const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        if (audioBufferHasSignal(decoded)) {
+          return { hasAudio: true, audioBuffer: decoded };
+        }
+        return { hasAudio: false, audioBuffer: null };
+      } catch {
+        // Silent videos or containers Web Audio can't decode directly fall through to sync checks
+      } finally {
+        ctx?.close().catch(() => {});
+      }
+    }
+  }
+
+  return {
+    hasAudio: detectSyncVideoAudio(video),
+    audioBuffer: null,
+  };
+}
+
+/**
+ * Picks which real media asset index to show for a given scene index (wraps cleanly).
+ */
+export function pickSceneMediaIndex(sceneIndex: number, mediaCount: number): number {
+  if (mediaCount <= 0) return -1;
+  const safeIdx = Math.max(0, Math.floor(sceneIndex));
+  return safeIdx % mediaCount;
 }
 
 /**
@@ -287,7 +451,8 @@ function drawCoverMedia(
   media: Exclude<CanvasBackgroundMedia, null>,
   w: number,
   h: number,
-  dimRatio = 0.45
+  dimRatio = 0.45,
+  fit: 'cover' | 'contain' = 'cover'
 ): boolean {
   const isVideo = typeof HTMLVideoElement !== 'undefined' && media instanceof HTMLVideoElement;
   const srcW = isVideo ? media.videoWidth : (media as HTMLImageElement).naturalWidth;
@@ -295,24 +460,39 @@ function drawCoverMedia(
   if (!srcW || !srcH) return false;
   if (isVideo && media.readyState < 2) return false;
 
-  const targetRatio = w / h;
-  const srcRatio = srcW / srcH;
-  let sx = 0;
-  let sy = 0;
-  let sw = srcW;
-  let sh = srcH;
-
-  if (srcRatio > targetRatio) {
-    sw = srcH * targetRatio;
-    sx = (srcW - sw) / 2;
+  if (fit === 'contain') {
+    ctx.fillStyle = '#06080C';
+    ctx.fillRect(0, 0, w, h);
+    const scale = Math.min(w / srcW, h / srcH);
+    const dw = srcW * scale;
+    const dh = srcH * scale;
+    const dx = (w - dw) / 2;
+    const dy = (h - dh) / 2;
+    ctx.drawImage(media, 0, 0, srcW, srcH, dx, dy, dw, dh);
   } else {
-    sh = srcW / targetRatio;
-    sy = (srcH - sh) / 2;
+    const targetRatio = w / h;
+    const srcRatio = srcW / srcH;
+    let sx = 0;
+    let sy = 0;
+    let sw = srcW;
+    let sh = srcH;
+
+    if (srcRatio > targetRatio) {
+      sw = srcH * targetRatio;
+      sx = (srcW - sw) / 2;
+    } else {
+      sh = srcW / targetRatio;
+      sy = (srcH - sh) / 2;
+    }
+
+    ctx.drawImage(media, sx, sy, sw, sh, 0, 0, w, h);
   }
 
-  ctx.drawImage(media, sx, sy, sw, sh, 0, 0, w, h);
-  ctx.fillStyle = `rgba(6, 8, 12, ${Math.min(0.85, Math.max(0.15, dimRatio))})`;
-  ctx.fillRect(0, 0, w, h);
+  const clampedDim = Math.min(0.85, Math.max(0, dimRatio));
+  if (clampedDim > 0) {
+    ctx.fillStyle = `rgba(6, 8, 12, ${clampedDim})`;
+    ctx.fillRect(0, 0, w, h);
+  }
   return true;
 }
 
@@ -331,17 +511,63 @@ export function drawReelFrame(
   backgroundMedia?: CanvasBackgroundMedia,
   backgroundDim = 0.45,
   backgroundPlan?: VisualBackgroundPlan | null,
-  backgroundPlanDim = 0.25
+  backgroundPlanDim = 0.25,
+  backgroundMediaList?: CanvasBackgroundMedia[],
+  skipStoryboardScenes = false,
+  mediaFit: 'cover' | 'contain' = 'cover'
 ) {
   const safeDuration = Math.max(1, script.durationSec);
   const clampedTime = Math.min(safeDuration, Math.max(0, timeSec));
+  const sceneIdx = Math.max(
+    0,
+    script.scenes.findIndex((s) => clampedTime >= s.startSec && clampedTime < s.endSec)
+  );
+  const activeSceneIdx =
+    clampedTime >= (script.scenes[script.scenes.length - 1]?.startSec ?? 0)
+      ? Math.max(0, script.scenes.length - 1)
+      : sceneIdx;
   const scene = findActiveScene(script.scenes, clampedTime);
   const sceneDur = Math.max(0.5, scene.endSec - scene.startSec);
   const sceneProgress = Math.min(1, Math.max(0, (clampedTime - scene.startSec) / sceneDur));
 
-  const drewCustomBg = backgroundMedia
-    ? drawCoverMedia(ctx, backgroundMedia, w, h, backgroundDim)
-    : false;
+  const validMediaList = Array.isArray(backgroundMediaList)
+    ? backgroundMediaList.filter((m): m is NonNullable<CanvasBackgroundMedia> => Boolean(m))
+    : [];
+  const chosenMedia =
+    validMediaList.length >= 2
+      ? validMediaList[pickSceneMediaIndex(activeSceneIdx, validMediaList.length)]
+      : backgroundMedia ?? validMediaList[0] ?? null;
+
+  let drewCustomBg = false;
+  if (chosenMedia) {
+    // Gentle Ken Burns drift on still campaign photos so multi-photo videos feel alive
+    const isStillImage =
+      typeof HTMLImageElement !== 'undefined' && chosenMedia instanceof HTMLImageElement;
+    if (isStillImage && validMediaList.length >= 2) {
+      ctx.save();
+      const zoom = 1 + 0.06 * sceneProgress;
+      ctx.translate(w / 2, h / 2);
+      ctx.scale(zoom, zoom);
+      ctx.translate(-w / 2, -h / 2);
+      drewCustomBg = drawCoverMedia(ctx, chosenMedia, w, h, backgroundDim, mediaFit);
+      ctx.restore();
+    } else {
+      drewCustomBg = drawCoverMedia(ctx, chosenMedia, w, h, backgroundDim, mediaFit);
+    }
+
+    // Short crossfade from the previous photo at scene boundaries
+    if (validMediaList.length >= 2 && activeSceneIdx > 0 && clampedTime - scene.startSec < 0.45) {
+      const prevMedia = validMediaList[pickSceneMediaIndex(activeSceneIdx - 1, validMediaList.length)];
+      if (prevMedia && prevMedia !== chosenMedia) {
+        const prevAlpha = Math.max(0, Math.min(1, 1 - (clampedTime - scene.startSec) / 0.45));
+        ctx.save();
+        ctx.globalAlpha = prevAlpha;
+        drawCoverMedia(ctx, prevMedia, w, h, backgroundDim, mediaFit);
+        ctx.restore();
+      }
+    }
+  }
+
   if (!drewCustomBg) {
     if (backgroundPlan) {
       drawProceduralBackgroundFrame(
@@ -359,12 +585,12 @@ export function drawReelFrame(
     }
   }
 
-  // Subtle top/bottom vignette for guaranteed caption legibility
+  // Subtle top/bottom vignette for legibility (lighter when showing clean video with original audio)
   const vignette = ctx.createLinearGradient(0, 0, 0, h);
-  vignette.addColorStop(0, 'rgba(0,0,0,0.42)');
+  vignette.addColorStop(0, skipStoryboardScenes ? 'rgba(0,0,0,0.28)' : 'rgba(0,0,0,0.42)');
   vignette.addColorStop(0.22, 'rgba(0,0,0,0)');
-  vignette.addColorStop(0.65, 'rgba(0,0,0,0.12)');
-  vignette.addColorStop(1, 'rgba(0,0,0,0.78)');
+  vignette.addColorStop(0.65, skipStoryboardScenes ? 'rgba(0,0,0,0)' : 'rgba(0,0,0,0.12)');
+  vignette.addColorStop(1, skipStoryboardScenes ? 'rgba(0,0,0,0.42)' : 'rgba(0,0,0,0.78)');
   ctx.fillStyle = vignette;
   ctx.fillRect(0, 0, w, h);
 
@@ -404,123 +630,127 @@ export function drawReelFrame(
   ctx.fillText(topicTag, w - padX, barY + 34 * fontScale);
   ctx.restore();
 
-  // Hook top banner for first 2.5s (matches ClipFlow Reel spec)
-  if (clampedTime <= 2.6 && script.hook.trim()) {
-    const fade = clampedTime > 2.1 ? Math.max(0, (2.6 - clampedTime) / 0.5) : 1;
-    ctx.save();
-    ctx.globalAlpha = fade;
-    const hookFontSize = Math.round(32 * fontScale);
-    ctx.font = `800 ${hookFontSize}px Inter, system-ui, sans-serif`;
-    const hookRtl = isRtlText(script.hook);
-    if ('direction' in ctx) {
-      ctx.direction = hookRtl ? 'rtl' : 'ltr';
+  // Hook top banner, Scene badge, and Storyboard karaoke captions are skipped
+  // when the background video already has its own audio track.
+  if (!skipStoryboardScenes) {
+    // Hook top banner for first 2.5s (matches ClipFlow Reel spec)
+    if (clampedTime <= 2.6 && script.hook.trim()) {
+      const fade = clampedTime > 2.1 ? Math.max(0, (2.6 - clampedTime) / 0.5) : 1;
+      ctx.save();
+      ctx.globalAlpha = fade;
+      const hookFontSize = Math.round(32 * fontScale);
+      ctx.font = `800 ${hookFontSize}px Inter, system-ui, sans-serif`;
+      const hookRtl = isRtlText(script.hook);
+      if ('direction' in ctx) {
+        ctx.direction = hookRtl ? 'rtl' : 'ltr';
+      }
+      const hookLines = wrapCanvasText(ctx, script.hook, maxContentW - 44 * fontScale).slice(0, 3);
+      const lineH = hookFontSize * 1.28;
+      const boxH = hookLines.length * lineH + 34 * fontScale;
+      const boxY = h * 0.135;
+
+      ctx.fillStyle = 'rgba(255,255,255,0.96)';
+      drawRoundedRect(ctx, padX, boxY, maxContentW, boxH, 20 * fontScale);
+      ctx.fill();
+
+      ctx.fillStyle = '#111317';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      hookLines.forEach((line, idx) => {
+        ctx.fillText(line, w / 2, boxY + 18 * fontScale + idx * lineH);
+      });
+      ctx.restore();
     }
-    const hookLines = wrapCanvasText(ctx, script.hook, maxContentW - 44 * fontScale).slice(0, 3);
-    const lineH = hookFontSize * 1.28;
-    const boxH = hookLines.length * lineH + 34 * fontScale;
-    const boxY = h * 0.135;
 
-    ctx.fillStyle = 'rgba(255,255,255,0.96)';
-    drawRoundedRect(ctx, padX, boxY, maxContentW, boxH, 20 * fontScale);
+    // Scene badge (HOOK / SIDE A / SIDE B / YOUR VIEW)
+    ctx.save();
+    const badgeColor =
+      scene.role === 'side_b'
+        ? '#0EA5E9'
+        : scene.role === 'ending'
+          ? '#10B981'
+          : script.accentHex || '#E8590C';
+    const labelText = scene.label.toUpperCase();
+    ctx.font = `800 ${Math.round(20 * fontScale)}px Inter, system-ui, sans-serif`;
+    const badgeW = Math.min(maxContentW, ctx.measureText(labelText).width + 44 * fontScale);
+    const badgeH = 44 * fontScale;
+    const badgeX = (w - badgeW) / 2;
+    const badgeY = h * 0.48;
+    ctx.fillStyle = badgeColor;
+    drawRoundedRect(ctx, badgeX, badgeY, badgeW, badgeH, 10 * fontScale);
     ctx.fill();
-
-    ctx.fillStyle = '#111317';
+    ctx.fillStyle = '#FFFFFF';
     ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    hookLines.forEach((line, idx) => {
-      ctx.fillText(line, w / 2, boxY + 18 * fontScale + idx * lineH);
-    });
-    ctx.restore();
-  }
-
-  // Scene badge (HOOK / SIDE A / SIDE B / YOUR VIEW)
-  ctx.save();
-  const badgeColor =
-    scene.role === 'side_b'
-      ? '#0EA5E9'
-      : scene.role === 'ending'
-        ? '#10B981'
-        : script.accentHex || '#E8590C';
-  const labelText = scene.label.toUpperCase();
-  ctx.font = `800 ${Math.round(20 * fontScale)}px Inter, system-ui, sans-serif`;
-  const badgeW = Math.min(maxContentW, ctx.measureText(labelText).width + 44 * fontScale);
-  const badgeH = 44 * fontScale;
-  const badgeX = (w - badgeW) / 2;
-  const badgeY = h * 0.48;
-  ctx.fillStyle = badgeColor;
-  drawRoundedRect(ctx, badgeX, badgeY, badgeW, badgeH, 10 * fontScale);
-  ctx.fill();
-  ctx.fillStyle = '#FFFFFF';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(labelText, w / 2, badgeY + badgeH / 2 + 1 * fontScale);
-  ctx.restore();
-
-  // Karaoke 3-word-per-line big captions in safe zone
-  const captionLines = chunkCaptions(scene.caption, 3);
-  if (captionLines.length > 0) {
-    const words = scene.caption.trim().split(/\s+/).filter(Boolean);
-    const activeGlobalWordIdx = Math.min(
-      words.length - 1,
-      Math.floor(sceneProgress * words.length)
-    );
-    const activeLineIdx = Math.min(
-      captionLines.length - 1,
-      Math.floor(activeGlobalWordIdx / 3)
-    );
-    const activeWordInLine = activeGlobalWordIdx % 3;
-    const lineWords = captionLines[activeLineIdx] ?? [];
-
-    ctx.save();
-    const capFontSize = Math.round(52 * fontScale);
-    ctx.font = `900 ${capFontSize}px Inter, system-ui, sans-serif`;
-    const rtl = isRtlText(scene.caption);
-    if ('direction' in ctx) {
-      ctx.direction = rtl ? 'rtl' : 'ltr';
-    }
     ctx.textBaseline = 'middle';
-    const centerY = h * 0.625;
-    const spaceW = ctx.measureText(' ').width * 1.15;
-    const wordWidths = lineWords.map((word) => ctx.measureText(word).width);
-    const totalLineW = wordWidths.reduce((a, b) => a + b, 0) + spaceW * Math.max(0, lineWords.length - 1);
-
-    // Subtle dark pill behind active phrase for crisp mobile contrast
-    ctx.fillStyle = 'rgba(0,0,0,0.48)';
-    const bgW = Math.min(maxContentW, totalLineW + 44 * fontScale);
-    drawRoundedRect(ctx, (w - bgW) / 2, centerY - 46 * fontScale, bgW, 92 * fontScale, 18 * fontScale);
-    ctx.fill();
-
-    // Scale down font slightly if phrase exceeds safe width
-    const scaleDown = totalLineW > maxContentW - 36 * fontScale
-      ? (maxContentW - 36 * fontScale) / totalLineW
-      : 1;
-    if (scaleDown < 1) {
-      ctx.font = `900 ${Math.round(capFontSize * scaleDown)}px Inter, system-ui, sans-serif`;
-    }
-    const scaledWidths = lineWords.map((word) => ctx.measureText(word).width);
-    const scaledSpace = ctx.measureText(' ').width * 1.15;
-    const scaledTotal =
-      scaledWidths.reduce((a, b) => a + b, 0) + scaledSpace * Math.max(0, lineWords.length - 1);
-
-    ctx.textAlign = 'left';
-    let cursorX = rtl ? (w + scaledTotal) / 2 : (w - scaledTotal) / 2;
-
-    lineWords.forEach((word, i) => {
-      const ww = scaledWidths[i];
-      if (rtl) {
-        cursorX -= ww;
-      }
-      ctx.shadowColor = 'rgba(0,0,0,0.85)';
-      ctx.shadowBlur = 10 * fontScale;
-      ctx.fillStyle = i === activeWordInLine ? '#FACC15' : '#FFFFFF';
-      ctx.fillText(word, cursorX, centerY);
-      if (rtl) {
-        cursorX -= scaledSpace;
-      } else {
-        cursorX += ww + scaledSpace;
-      }
-    });
+    ctx.fillText(labelText, w / 2, badgeY + badgeH / 2 + 1 * fontScale);
     ctx.restore();
+
+    // Karaoke 3-word-per-line big captions in safe zone
+    const captionLines = chunkCaptions(scene.caption, 3);
+    if (captionLines.length > 0) {
+      const words = scene.caption.trim().split(/\s+/).filter(Boolean);
+      const activeGlobalWordIdx = Math.min(
+        words.length - 1,
+        Math.floor(sceneProgress * words.length)
+      );
+      const activeLineIdx = Math.min(
+        captionLines.length - 1,
+        Math.floor(activeGlobalWordIdx / 3)
+      );
+      const activeWordInLine = activeGlobalWordIdx % 3;
+      const lineWords = captionLines[activeLineIdx] ?? [];
+
+      ctx.save();
+      const capFontSize = Math.round(52 * fontScale);
+      ctx.font = `900 ${capFontSize}px Inter, system-ui, sans-serif`;
+      const rtl = isRtlText(scene.caption);
+      if ('direction' in ctx) {
+        ctx.direction = rtl ? 'rtl' : 'ltr';
+      }
+      ctx.textBaseline = 'middle';
+      const centerY = h * 0.625;
+      const spaceW = ctx.measureText(' ').width * 1.15;
+      const wordWidths = lineWords.map((word) => ctx.measureText(word).width);
+      const totalLineW = wordWidths.reduce((a, b) => a + b, 0) + spaceW * Math.max(0, lineWords.length - 1);
+
+      // Subtle dark pill behind active phrase for crisp mobile contrast
+      ctx.fillStyle = 'rgba(0,0,0,0.48)';
+      const bgW = Math.min(maxContentW, totalLineW + 44 * fontScale);
+      drawRoundedRect(ctx, (w - bgW) / 2, centerY - 46 * fontScale, bgW, 92 * fontScale, 18 * fontScale);
+      ctx.fill();
+
+      // Scale down font slightly if phrase exceeds safe width
+      const scaleDown = totalLineW > maxContentW - 36 * fontScale
+        ? (maxContentW - 36 * fontScale) / totalLineW
+        : 1;
+      if (scaleDown < 1) {
+        ctx.font = `900 ${Math.round(capFontSize * scaleDown)}px Inter, system-ui, sans-serif`;
+      }
+      const scaledWidths = lineWords.map((word) => ctx.measureText(word).width);
+      const scaledSpace = ctx.measureText(' ').width * 1.15;
+      const scaledTotal =
+        scaledWidths.reduce((a, b) => a + b, 0) + scaledSpace * Math.max(0, lineWords.length - 1);
+
+      ctx.textAlign = 'left';
+      let cursorX = rtl ? (w + scaledTotal) / 2 : (w - scaledTotal) / 2;
+
+      lineWords.forEach((word, i) => {
+        const ww = scaledWidths[i];
+        if (rtl) {
+          cursorX -= ww;
+        }
+        ctx.shadowColor = 'rgba(0,0,0,0.85)';
+        ctx.shadowBlur = 10 * fontScale;
+        ctx.fillStyle = i === activeWordInLine ? '#FACC15' : '#FFFFFF';
+        ctx.fillText(word, cursorX, centerY);
+        if (rtl) {
+          cursorX -= scaledSpace;
+        } else {
+          cursorX += ww + scaledSpace;
+        }
+      });
+      ctx.restore();
+    }
   }
 
   // Compact synced waveform strip whenever real podcast audio is loaded on non-soundwave styles
@@ -566,7 +796,9 @@ export function drawReelFrame(
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(
-    `${Math.floor(clampedTime)}s / ${Math.round(safeDuration)}s · Do you agree?`,
+    skipStoryboardScenes
+      ? `${Math.floor(clampedTime)}s / ${Math.round(safeDuration)}s`
+      : `${Math.floor(clampedTime)}s / ${Math.round(safeDuration)}s · Do you agree?`,
     w / 2,
     h * 0.9
   );
@@ -692,7 +924,99 @@ export async function renderReelToWebm(
     }
   }
 
-  const candidateMimes = hasAudio
+  let hasCapturedFallbackAudio = false;
+  let attachedTempContainer: HTMLDivElement | null = null;
+  const bgVideo =
+    typeof HTMLVideoElement !== 'undefined' && options.backgroundMedia instanceof HTMLVideoElement
+      ? options.backgroundMedia
+      : null;
+  const detachTempVideo = () => {
+    if (attachedTempContainer) {
+      try {
+        attachedTempContainer.remove();
+      } catch {
+        // ignore
+      }
+      attachedTempContainer = null;
+    }
+  };
+  const seekVideoToStart = async (v: HTMLVideoElement) => {
+    if (v.currentTime <= 0.05) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        v.removeEventListener('seeked', done);
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(done, 450);
+      v.addEventListener('seeked', done, { once: true });
+      try {
+        v.currentTime = 0;
+      } catch {
+        done();
+      }
+    });
+  };
+  if (bgVideo) {
+    // Detached <video> elements get frame-throttled by Chromium/Safari during Canvas capture;
+    // temporarily host it in an offscreen hidden element so every decoded frame advances smoothly.
+    if (!bgVideo.isConnected && typeof document !== 'undefined' && document.body) {
+      const holder = document.createElement('div');
+      holder.setAttribute('aria-hidden', 'true');
+      holder.style.position = 'fixed';
+      holder.style.left = '-9999px';
+      holder.style.top = '0';
+      holder.style.width = '2px';
+      holder.style.height = '2px';
+      holder.style.opacity = '0.001';
+      holder.style.pointerEvents = 'none';
+      holder.style.overflow = 'hidden';
+      holder.appendChild(bgVideo);
+      document.body.appendChild(holder);
+      attachedTempContainer = holder;
+    }
+
+    bgVideo.loop = true;
+    bgVideo.playsInline = true;
+    await seekVideoToStart(bgVideo);
+
+    const wantsFallbackAudio = !options.audioBuffer && Boolean(options.skipStoryboardScenes);
+    if (wantsFallbackAudio) {
+      try {
+        bgVideo.muted = false;
+        await bgVideo.play();
+        const captureFn = (
+          bgVideo as HTMLVideoElement & {
+            captureStream?: () => MediaStream;
+            mozCaptureStream?: () => MediaStream;
+          }
+        ).captureStream ?? (bgVideo as HTMLVideoElement & { mozCaptureStream?: () => MediaStream }).mozCaptureStream;
+        if (captureFn) {
+          const vStream = captureFn.call(bgVideo);
+          vStream.getAudioTracks().forEach((tr) => {
+            combinedStream.addTrack(tr);
+            hasCapturedFallbackAudio = true;
+          });
+        }
+        if (!hasCapturedFallbackAudio) {
+          bgVideo.muted = true;
+        }
+      } catch {
+        // Autoplay blocked on unmuted playback: retry muted so frames always advance!
+        bgVideo.muted = true;
+        await bgVideo.play().catch(() => {});
+      }
+    } else {
+      bgVideo.muted = true;
+      await bgVideo.play().catch(() => {});
+    }
+  }
+
+  const effectiveHasAudio = hasAudio || hasCapturedFallbackAudio;
+  const candidateMimes = effectiveHasAudio
     ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
     : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
   const preferredMime =
@@ -701,7 +1025,7 @@ export async function renderReelToWebm(
   const recorder = new MediaRecorder(combinedStream, {
     mimeType: preferredMime,
     videoBitsPerSecond: options.width >= 1080 ? 4_500_000 : 2_500_000,
-    ...(hasAudio ? { audioBitsPerSecond: 128_000 } : {}),
+    ...(effectiveHasAudio ? { audioBitsPerSecond: 128_000 } : {}),
   });
 
   const chunks: BlobPart[] = [];
@@ -725,21 +1049,7 @@ export async function renderReelToWebm(
     audioCtx?.close().catch(() => {});
   };
 
-  const bgVideo =
-    typeof HTMLVideoElement !== 'undefined' && options.backgroundMedia instanceof HTMLVideoElement
-      ? options.backgroundMedia
-      : null;
-  if (bgVideo) {
-    try {
-      bgVideo.currentTime = 0;
-      bgVideo.muted = true;
-      bgVideo.loop = true;
-      await bgVideo.play();
-    } catch {
-      // ignore autoplay restriction
-    }
-  }
-
+  const fitMode = options.mediaFit ?? 'cover';
   drawReelFrame(
     ctx,
     script,
@@ -751,7 +1061,10 @@ export async function renderReelToWebm(
     options.backgroundMedia,
     options.backgroundDim,
     options.backgroundPlan,
-    options.backgroundPlanDim
+    options.backgroundPlanDim,
+    options.backgroundMediaList,
+    Boolean(options.skipStoryboardScenes),
+    fitMode
   );
   recorder.start();
   if (audioSource && options.audioBuffer) {
@@ -764,6 +1077,8 @@ export async function renderReelToWebm(
 
   const durationMs = Math.max(1000, script.durationSec * 1000);
   const startMs = performance.now();
+  let lastVideoTime = bgVideo ? bgVideo.currentTime : 0;
+  let lastStallCheckMs = startMs;
 
   await new Promise<void>((resolve, reject) => {
     let timerId = 0;
@@ -776,7 +1091,11 @@ export async function renderReelToWebm(
       if (options.signal?.aborted) {
         cleanup();
         cleanupAudio();
-        if (bgVideo) bgVideo.pause();
+        if (bgVideo) {
+          bgVideo.pause();
+          bgVideo.muted = true;
+        }
+        detachTempVideo();
         try {
           recorder.stop();
         } catch {
@@ -787,8 +1106,32 @@ export async function renderReelToWebm(
         return;
       }
 
-      const elapsedMs = performance.now() - startMs;
+      const nowMs = performance.now();
+      const elapsedMs = nowMs - startMs;
       const elapsedSec = Math.min(script.durationSec, elapsedMs / 1000);
+
+      // Watchdog: if the browser paused or stalled bgVideo mid-render, resume or sync currentTime
+      if (bgVideo && !bgVideo.ended) {
+        if (bgVideo.paused) {
+          bgVideo.muted = true;
+          bgVideo.play().catch(() => {});
+        } else if (nowMs - lastStallCheckMs > 300) {
+          const cur = bgVideo.currentTime;
+          if (Math.abs(cur - lastVideoTime) < 0.02 && bgVideo.duration > 0.2) {
+            const targetTime = elapsedSec % bgVideo.duration;
+            try {
+              if (Math.abs(targetTime - cur) > 0.2) {
+                bgVideo.currentTime = targetTime;
+              }
+            } catch {
+              // ignore seek error
+            }
+          }
+          lastVideoTime = bgVideo.currentTime;
+          lastStallCheckMs = nowMs;
+        }
+      }
+
       drawReelFrame(
         ctx,
         script,
@@ -800,7 +1143,10 @@ export async function renderReelToWebm(
         options.backgroundMedia,
         options.backgroundDim,
         options.backgroundPlan,
-        options.backgroundPlanDim
+        options.backgroundPlanDim,
+        options.backgroundMediaList,
+        Boolean(options.skipStoryboardScenes),
+        fitMode
       );
       options.onProgress?.(Math.min(1, elapsedMs / durationMs));
 
@@ -817,7 +1163,11 @@ export async function renderReelToWebm(
 
   recorder.stop();
   cleanupAudio();
-  if (bgVideo) bgVideo.pause();
+  if (bgVideo) {
+    bgVideo.pause();
+    bgVideo.muted = true;
+  }
+  detachTempVideo();
   combinedStream.getTracks().forEach((tr) => tr.stop());
   options.onProgress?.(1);
   return stopPromise;
