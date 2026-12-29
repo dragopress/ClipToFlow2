@@ -1,0 +1,55 @@
+{
+  "packageId": "com.cliptoflow.app",
+  "host": "ais-pre-4kczmlnv6aa2mhvmgvp2xp-67055679439.europe-west2.run.app",
+  "name": "ClipFlow",
+  "launcherName": "ClipFlow",
+  "display": "standalone",
+  "orientation": "portrait",
+  "themeColor": "#0B0E13",
+  "navigationColor": "#0B0E13",
+  "navigationColorDark": "#0B0E13",
+  "navigationDividerColor": "#0B0E13",
+  "navigationDividerColorDark": "#0B0E13",
+  "backgroundColor": "#0B0E13",
+  "startUrl": "/",
+  "iconUrl": "https://ais-pre-4kczmlnv6aa2mhvmgvp2xp-67055679439.europe-west2.run.app/pwa-512x512.png",
+  "maskableIconUrl": "https://ais-pre-4kczmlnv6aa2mhvmgvp2xp-67055679439.europe-west2.run.app/pwa-maskable-512x512.png",
+  "webManifestUrl": "https://ais-pre-4kczmlnv6aa2mhvmgvp2xp-67055679439.europe-west2.run.app/manifest.webmanifest",
+  "shortcuts": [
+    {
+      "name": "New Clip",
+      "shortName": "New Clip",
+      "url": "/?action=new-clip",
+      "chosenIconUrl": "https://ais-pre-4kczmlnv6aa2mhvmgvp2xp-67055679439.europe-west2.run.app/pwa-192x192.png"
+    },
+    {
+      "name": "Sources",
+      "shortName": "Sources",
+      "url": "/?screen=sources",
+      "chosenIconUrl": "https://ais-pre-4kczmlnv6aa2mhvmgvp2xp-67055679439.europe-west2.run.app/pwa-192x192.png"
+    },
+    {
+      "name": "Pipeline",
+      "shortName": "Pipeline",
+      "url": "/?screen=pipeline",
+      "chosenIconUrl": "https://ais-pre-4kczmlnv6aa2mhvmgvp2xp-67055679439.europe-west2.run.app/pwa-192x192.png"
+    },
+    {
+      "name": "Settings",
+      "shortName": "Settings",
+      "url": "/?screen=settings",
+      "chosenIconUrl": "https://ais-pre-4kczmlnv6aa2mhvmgvp2xp-67055679439.europe-west2.run.app/pwa-192x192.png"
+    }
+  ],
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "android"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "fallbackType": "customtabs",
+  "generatorApp": "bubblewrap-cli",
+  "enableNotifications": false,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false
+}

@@ -26,7 +26,7 @@ Open the app at `http://localhost:3000`. It comes pre-loaded with demo data (`De
 ## 3. How to Run the Flow
 
 1. Open **Pipeline** (or click **Run Flow** on the **Dashboard**).
-2. Drag any of the 11 workflow nodes to arrange your flow, click any node to edit its parameters, or use the **Zoom**, **Fit**, and **Auto-arrange** controls in the toolbar.
+2. Drag any of the 12 workflow nodes to arrange your flow, click any node to edit its parameters, or use the **Zoom**, **Fit**, and **Auto-arrange** controls in the toolbar.
 3. Click **Run Flow** to execute step-by-step:
    - Verifies there is at least one permitted `new` source.
    - Runs the live Arabic + English **Neutrality check** against your editable banned words list.
@@ -35,7 +35,7 @@ Open the app at `http://localhost:3000`. It comes pre-loaded with demo data (`De
 
 ## 4. How to Export Workflows & Captions
 
-1. **n8n & Windmill flows**: Open **Pipeline**, edit any node parameters (including Node 5 hooks and Node 8 neutrality rules), then click **Export n8n** (`clipflow-n8n-workflow.json`) or **Export Windmill** (`clipflow-windmill-flow.json` with `make_clip.sh` step and manual approval gate).
+1. **n8n & Windmill flows**: Open **Pipeline**, edit any node parameters (including Node 5 hooks, Node 8 neutrality rules, and the 12-node topic_finder workflow), then click **Export n8n** (`clipflow-n8n-workflow.json`) or **Export Windmill** (`clipflow-windmill-flow.json` with `make_clip.sh` step and manual approval gate).
 2. **SRT, ASS & `job.json`**: Open any clip in **Dashboard** (Preview or Edit) or **New Clip Studio** to download `.srt`, vertical `1080×1920` `.ass` (2.5s top hook + yellow active word), and `.job.json` for `/data/scripts/make_clip.sh`.
 
 ## 5. AI Hook & Moment Finder (Optional)
