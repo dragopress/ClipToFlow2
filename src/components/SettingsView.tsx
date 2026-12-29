@@ -38,6 +38,7 @@ import {
 } from '../utils/sourceCategories';
 import { downloadJson, readJsonFile } from '../utils/storage';
 import { AndroidAppSection } from './AndroidAppSection';
+import { SettingsAutomationSection } from './SettingsAutomationSection';
 import { SettingsIntegrationsSection } from './SettingsIntegrationsSection';
 
 interface SettingsViewProps {
@@ -663,6 +664,13 @@ export function SettingsView({
           </div>
         </section>
       </div>
+
+      <SettingsAutomationSection
+        settings={settings}
+        isAr={isAr}
+        onUpdateSettings={onUpdateSettings}
+        onNotify={onNotify}
+      />
 
       <SettingsIntegrationsSection
         settings={settings}

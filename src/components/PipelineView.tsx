@@ -46,6 +46,15 @@ import { isDirectVideoUrl } from '../utils/videoLinks';
 import { buildDefaultScriptFromClip } from '../utils/videoRenderer';
 import type { CopyBundle } from '../utils/i18n';
 import { downloadJson } from '../utils/storage';
+import type { AiDecisionVerdict } from '../utils/aiHelpers';
+import {
+  applyCampaignAutoFixes,
+  evaluateAutoApproval,
+  pickBestOpenSlotPerPlatform,
+  resolveAutomationConfig,
+} from '../utils/automationHelpers';
+import { partitionReferenceMaterials } from '../utils/referenceMaterials';
+import { PipelineAutomationBar } from './PipelineAutomationBar';
 
 function getBlockedSubtitle(kind: PipelineNode['kind']): string {
   switch (kind) {
@@ -84,6 +93,8 @@ interface PipelineViewProps {
   onCreateClipFromRun?: (clip: ClipItem) => void;
   onOpenDashboard?: () => void;
   onOpenTopicAutomation?: () => void;
+  onUpdateSettings?: (settings: ClipFlowSettings) => void;
+  onOpenSettings?: () => void;
   onMarkRunComplete: () => void;
 }
 
@@ -106,6 +117,8 @@ export function PipelineView({
   onCreateClipFromRun,
   onOpenDashboard,
   onOpenTopicAutomation,
+  onUpdateSettings,
+  onOpenSettings,
   onMarkRunComplete,
 }: PipelineViewProps) {
   const isAr = settings.uiLanguage === 'ar';
@@ -297,16 +310,120 @@ export function PipelineView({
 
     const sequence = [...nodes].sort((a, b) => a.order - b.order);
     const nextSource = pickNextPermittedSource(sources);
-    const neutrality = checkNeutrality(activeHook, activeCaption, settings.bannedWords, settings.neutralReplacements);
-    const hookValidation = validateHook(activeHook, settings.bannedWords, activeHookMaxChars, settings.neutralReplacements);
+    const autoCfg = resolveAutomationConfig(settings);
+
+    // Optional Auto-Fix: apply neutral replacements + append missing campaign required hashtags
+    const autoFixed = autoCfg.autoFixNeutralityAndTags
+      ? applyCampaignAutoFixes({
+          hook: activeHook,
+          caption: activeCaption,
+          requiredHashtags: nextSource?.campaignRules?.requiredHashtags,
+          neutralReplacements: settings.neutralReplacements,
+        })
+      : { hook: activeHook, caption: activeCaption, replacedTerms: [], addedHashtags: [] };
+    const effectiveHook = autoFixed.hook;
+    const effectiveCaption = autoFixed.caption;
+
+    if (autoFixed.replacedTerms.length > 0 || autoFixed.addedHashtags.length > 0) {
+      const notes: string[] = [];
+      if (autoFixed.replacedTerms.length > 0) {
+        notes.push(`replaced ${autoFixed.replacedTerms.join(', ')}`);
+      }
+      if (autoFixed.addedHashtags.length > 0) {
+        notes.push(`added ${autoFixed.addedHashtags.join(' ')}`);
+      }
+      onAppendLog({
+        nodeTitle: 'Auto-Fix',
+        level: 'info',
+        message: `Applied auto-fixes: ${notes.join(' · ')}.`,
+      });
+    }
+
+    const neutrality = checkNeutrality(
+      effectiveHook,
+      effectiveCaption,
+      settings.bannedWords,
+      settings.neutralReplacements
+    );
+    const hookValidation = validateHook(
+      effectiveHook,
+      settings.bannedWords,
+      activeHookMaxChars,
+      settings.neutralReplacements
+    );
     const winner = computeWinningTopicForWindow(clips, settings.topicWindowDays);
     const errorHandlerNode = sequence.find((n) => n.kind === 'error_handler');
     let generatedClip: ClipItem | null = null;
     let detectedTopic = settings.theme === 'any' ? 'cosmos' : settings.theme;
-    const sampleTranscript =
+    let campaignHardFail = false;
+    let liveTranscript: string | null = null;
+    let decisionVerdict: AiDecisionVerdict | null = null;
+    let sampleTranscript =
       clips.find((c) => c.sourceId === nextSource?.id)?.transcriptSnippet ??
       clips[0]?.transcriptSnippet ??
-      `${activeHook} ${activeCaption}`;
+      `${effectiveHook} ${effectiveCaption}`;
+
+    // Fire-and-forget async helpers kicked off at run start so they resolve smoothly during animation
+    const parts = partitionReferenceMaterials(nextSource?.campaignRules?.referenceMaterials);
+    const directMediaUrl =
+      (nextSource?.url && isDirectVideoUrl(nextSource.url) ? nextSource.url : null) ??
+      parts.directVideos[0]?.url ??
+      null;
+
+    const transcribePromise: Promise<string | null> =
+      autoCfg.autoTranscribeSource && directMediaUrl && directMediaUrl.startsWith('https://')
+        ? fetch('/api/ai/transcribe-url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: directMediaUrl,
+              language:
+                settings.uiLanguage === 'ar'
+                  ? 'ar'
+                  : settings.uiLanguage === 'en'
+                    ? 'en'
+                    : 'auto',
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d: { transcript?: string } | null) =>
+              d?.transcript ? String(d.transcript).trim() : null
+            )
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    const decisionPromise: Promise<AiDecisionVerdict | null> =
+      autoCfg.autoScoreDecision && nextSource
+        ? fetch('/api/ai/decide', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: nextSource.campaignRules ? 'campaign' : 'clip',
+              title: nextSource.title,
+              hook: effectiveHook,
+              caption: effectiveCaption,
+              license: nextSource.license,
+              rulesSummary: nextSource.campaignRules?.rulesSummary ?? '',
+              url: nextSource.url,
+              hasVideo: Boolean(directMediaUrl),
+              hasImages: parts.directImages.length > 0,
+              permissionFlag: nextSource.permission,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d: { verdict?: AiDecisionVerdict } | null) => d?.verdict ?? null)
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    transcribePromise.then((t) => {
+      if (t) {
+        liveTranscript = t;
+        sampleTranscript = t;
+      }
+    });
+    decisionPromise.then((v) => {
+      if (v) decisionVerdict = v;
+    });
 
     let working: PipelineNode[] = sequence.map((n) => ({
       ...n,
@@ -339,6 +456,19 @@ export function PipelineView({
           level: 'warn',
           message: `Fallback active: ${retries} retry attempt(s), alert via ${channel}, keeping draft in Review queue.`,
         });
+      }
+      if (autoCfg.webhookEnabled && autoCfg.alertOnPublishFailure && autoCfg.webhookUrl.startsWith('https://')) {
+        fetch('/api/automation/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            webhookUrl: autoCfg.webhookUrl,
+            event: 'pipeline_blocked',
+            title: `Pipeline blocked at ${node.title}`,
+            message: msg,
+            campaignName: nextSource?.campaignRules?.title,
+          }),
+        }).catch(() => {});
       }
       setSelectedNodeId(node.id);
       setIsRunning(false);
@@ -401,12 +531,13 @@ export function PipelineView({
             const cutMax = Math.max(15, Number(sequence.find((n) => n.kind === 'cut')?.config.max_seconds ?? 40) || 40);
             const durationSec = Math.min(45, Math.max(15, clips[0]?.durationSec ?? 34));
             const checks = evaluateClipAgainstCampaignRules(
-              { hook: activeHook, caption: activeCaption, durationSec },
+              { hook: effectiveHook, caption: effectiveCaption, durationSec },
               nextSource.campaignRules,
               settings.bannedWords,
               settings.neutralReplacements
             );
             const hardFails = checks.filter((c) => c.status === 'fail');
+            if (hardFails.length > 0) campaignHardFail = true;
             const hashtagWarn = checks.find((c) => c.label === 'Required hashtags' && c.status === 'warn');
             const durationWarn = checks.find((c) => c.label === 'Reel duration' && c.status === 'warn');
             const shouldBlock =
@@ -630,8 +761,8 @@ export function PipelineView({
                 source: nextSource,
                 settings,
                 winningTheme: winner.theme,
-                hook: activeHook,
-                caption: activeCaption,
+                hook: effectiveHook,
+                caption: effectiveCaption,
                 existingClips: clips,
               });
             }
@@ -649,6 +780,53 @@ export function PipelineView({
                 ).slice(0, 6),
               };
             }
+            if (generatedClip && autoCfg.autoPickBestSlot) {
+              const bestSlot = pickBestOpenSlotPerPlatform(
+                settings.publishTimes,
+                clips,
+                'youtube'
+              );
+              generatedClip = { ...generatedClip, scheduleSlot: bestSlot };
+            }
+            if (generatedClip && liveTranscript) {
+              generatedClip = {
+                ...generatedClip,
+                transcriptSnippet: liveTranscript.slice(0, 1200),
+                episodeTranscript: liveTranscript,
+              };
+            }
+            if (generatedClip && autoCfg.autoScoreDecision && decisionVerdict) {
+              const approval = evaluateAutoApproval({
+                config: autoCfg,
+                neutralityOk: neutrality.ok,
+                campaignHardFail,
+                verdict: decisionVerdict,
+              });
+              generatedClip = { ...generatedClip, status: approval.status };
+              onAppendLog({
+                nodeTitle: 'Decision AI',
+                level: approval.status === 'scheduled' ? 'success' : 'info',
+                message: approval.reason,
+              });
+              if (
+                approval.status === 'scheduled' &&
+                autoCfg.webhookEnabled &&
+                autoCfg.webhookUrl.startsWith('https://')
+              ) {
+                fetch('/api/automation/webhook', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    webhookUrl: autoCfg.webhookUrl,
+                    event: 'clip_auto_scheduled',
+                    title: 'Clip auto-scheduled',
+                    message: `${generatedClip.hook} (${generatedClip.scheduleSlot})`,
+                    clipId: generatedClip.id,
+                    campaignName: generatedClip.campaignName,
+                  }),
+                }).catch(() => {});
+              }
+            }
           }
           if (generatedClip) {
             onCreateClipFromRun?.(generatedClip);
@@ -656,7 +834,7 @@ export function PipelineView({
             onAppendLog({
               nodeTitle: 'Clip Created',
               level: 'success',
-              message: `Created Review clip (${generatedClip.id}) from "${generatedClip.sourceTitle}" at slot ${generatedClip.scheduleSlot}.`,
+              message: `Created ${generatedClip.status === 'scheduled' ? 'Scheduled' : 'Review'} clip (${generatedClip.id}) from "${generatedClip.sourceTitle}" at slot ${generatedClip.scheduleSlot}.`,
             });
           }
           setIsRunning(false);
@@ -899,6 +1077,20 @@ export function PipelineView({
           </button>
         </div>
       </div>
+
+      {/* Inline Automation Toggles */}
+      {onUpdateSettings && (
+        <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 overflow-hidden">
+          <PipelineAutomationBar
+            config={resolveAutomationConfig(settings)}
+            isAr={isAr}
+            onChange={(nextAutomation) =>
+              onUpdateSettings({ ...settings, automation: nextAutomation })
+            }
+            onOpenSettings={onOpenSettings}
+          />
+        </div>
+      )}
 
       {/* Blocked Alert Banner */}
       {lastBlockedMsg && (

@@ -5,9 +5,29 @@ import type {
   VisualBackgroundPlan,
 } from '../types/clipflow';
 import { chunkCaptions } from './clipflow';
+import {
+  type CaptionStyleConfig,
+  DEFAULT_CAPTION_STYLE,
+  pickBestRecorderFormat,
+  resolveCaptionCenterY,
+  resolveCaptionFontStack,
+  resolveCaptionSizeMultiplier,
+} from './videoEditor';
+import {
+  computeNextFrameDelayMs,
+  resolveVideoPlaybackAction,
+} from './videoPlaylist';
 import { drawProceduralBackgroundFrame } from './visualBgGenerator';
 
 export type CanvasBackgroundMedia = HTMLImageElement | HTMLVideoElement | null;
+
+export interface RenderPlaylistEntry {
+  element: HTMLVideoElement;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  audioBuffer?: AudioBuffer | null;
+}
 
 export interface RenderReelOptions {
   width: number;
@@ -22,11 +42,21 @@ export interface RenderReelOptions {
   waveformPeaks?: number[] | null;
   backgroundMedia?: CanvasBackgroundMedia;
   backgroundMediaList?: CanvasBackgroundMedia[];
+  videoPlaylist?: RenderPlaylistEntry[];
   backgroundDim?: number;
   backgroundPlan?: VisualBackgroundPlan | null;
   backgroundPlanDim?: number;
   skipStoryboardScenes?: boolean;
   mediaFit?: 'cover' | 'contain';
+  captionStyle?: CaptionStyleConfig;
+  preferMp4?: boolean;
+  trimStartSec?: number;
+  trimEndSec?: number;
+  onFormatResolved?: (info: {
+    mimeType: string;
+    extension: '.mp4' | '.webm';
+    isMp4: boolean;
+  }) => void;
 }
 
 export type ExportAspectMode = 'original' | 'vertical_9_16';
@@ -514,7 +544,8 @@ export function drawReelFrame(
   backgroundPlanDim = 0.25,
   backgroundMediaList?: CanvasBackgroundMedia[],
   skipStoryboardScenes = false,
-  mediaFit: 'cover' | 'contain' = 'cover'
+  mediaFit: 'cover' | 'contain' = 'cover',
+  captionStyle: CaptionStyleConfig = DEFAULT_CAPTION_STYLE
 ) {
   const safeDuration = Math.max(1, script.durationSec);
   const clampedTime = Math.min(safeDuration, Math.max(0, timeSec));
@@ -662,7 +693,17 @@ export function drawReelFrame(
       ctx.restore();
     }
 
-    // Scene badge (HOOK / SIDE A / SIDE B / YOUR VIEW)
+    const capStyle = captionStyle ?? DEFAULT_CAPTION_STYLE;
+    const capFontStack = resolveCaptionFontStack(capStyle.fontFamily);
+    const capSizeMult = resolveCaptionSizeMultiplier(capStyle.size);
+    const centerY = resolveCaptionCenterY(capStyle.position, h);
+    const wordsPerLine = capStyle.wordsPerLine || 3;
+    const highlightHex = capStyle.highlightColor || '#FACC15';
+    const isMinimalBox = capStyle.preset === 'boxed_minimal';
+    const isKaraokePop = capStyle.preset === 'karaoke_pop';
+    const isAccentBar = capStyle.preset === 'accent_bar';
+
+    // Scene badge positioned cleanly away from the caption line
     ctx.save();
     const badgeColor =
       scene.role === 'side_b'
@@ -671,11 +712,14 @@ export function drawReelFrame(
           ? '#10B981'
           : script.accentHex || '#E8590C';
     const labelText = scene.label.toUpperCase();
-    ctx.font = `800 ${Math.round(20 * fontScale)}px Inter, system-ui, sans-serif`;
+    ctx.font = `800 ${Math.round(20 * fontScale)}px ${capFontStack}`;
     const badgeW = Math.min(maxContentW, ctx.measureText(labelText).width + 44 * fontScale);
-    const badgeH = 44 * fontScale;
+    const badgeH = 42 * fontScale;
     const badgeX = (w - badgeW) / 2;
-    const badgeY = h * 0.48;
+    const badgeY =
+      capStyle.position === 'top'
+        ? centerY + 64 * fontScale
+        : Math.max(h * 0.16, centerY - 102 * fontScale * capSizeMult);
     ctx.fillStyle = badgeColor;
     drawRoundedRect(ctx, badgeX, badgeY, badgeW, badgeH, 10 * fontScale);
     ctx.fill();
@@ -685,8 +729,8 @@ export function drawReelFrame(
     ctx.fillText(labelText, w / 2, badgeY + badgeH / 2 + 1 * fontScale);
     ctx.restore();
 
-    // Karaoke 3-word-per-line big captions in safe zone
-    const captionLines = chunkCaptions(scene.caption, 3);
+    // Styled bilingual word-by-word highlighted captions (zero shadowBlur for fast rendering)
+    const captionLines = chunkCaptions(scene.caption, wordsPerLine);
     if (captionLines.length > 0) {
       const words = scene.caption.trim().split(/\s+/).filter(Boolean);
       const activeGlobalWordIdx = Math.min(
@@ -695,54 +739,110 @@ export function drawReelFrame(
       );
       const activeLineIdx = Math.min(
         captionLines.length - 1,
-        Math.floor(activeGlobalWordIdx / 3)
+        Math.floor(activeGlobalWordIdx / wordsPerLine)
       );
-      const activeWordInLine = activeGlobalWordIdx % 3;
+      const activeWordInLine = activeGlobalWordIdx % wordsPerLine;
       const lineWords = captionLines[activeLineIdx] ?? [];
 
       ctx.save();
-      const capFontSize = Math.round(52 * fontScale);
-      ctx.font = `900 ${capFontSize}px Inter, system-ui, sans-serif`;
+      const baseFontPx = (isMinimalBox ? 36 : isKaraokePop ? 54 : 46) * capSizeMult * fontScale;
+      const capWeight = isMinimalBox ? 700 : 900;
+      const buildFont = (px: number) => `${capWeight} ${Math.round(px)}px ${capFontStack}`;
+      ctx.font = buildFont(baseFontPx);
       const rtl = isRtlText(scene.caption);
       if ('direction' in ctx) {
         ctx.direction = rtl ? 'rtl' : 'ltr';
       }
       ctx.textBaseline = 'middle';
-      const centerY = h * 0.625;
-      const spaceW = ctx.measureText(' ').width * 1.15;
-      const wordWidths = lineWords.map((word) => ctx.measureText(word).width);
-      const totalLineW = wordWidths.reduce((a, b) => a + b, 0) + spaceW * Math.max(0, lineWords.length - 1);
 
-      // Subtle dark pill behind active phrase for crisp mobile contrast
-      ctx.fillStyle = 'rgba(0,0,0,0.48)';
-      const bgW = Math.min(maxContentW, totalLineW + 44 * fontScale);
-      drawRoundedRect(ctx, (w - bgW) / 2, centerY - 46 * fontScale, bgW, 92 * fontScale, 18 * fontScale);
-      ctx.fill();
+      const spaceW = ctx.measureText(' ').width * 1.18;
+      const rawWidths = lineWords.map((word) => ctx.measureText(word).width);
+      const totalLineW =
+        rawWidths.reduce((a, b) => a + b, 0) + spaceW * Math.max(0, lineWords.length - 1);
 
-      // Scale down font slightly if phrase exceeds safe width
-      const scaleDown = totalLineW > maxContentW - 36 * fontScale
-        ? (maxContentW - 36 * fontScale) / totalLineW
-        : 1;
-      if (scaleDown < 1) {
-        ctx.font = `900 ${Math.round(capFontSize * scaleDown)}px Inter, system-ui, sans-serif`;
-      }
+      const scaleDown =
+        totalLineW > maxContentW - 44 * fontScale
+          ? (maxContentW - 44 * fontScale) / totalLineW
+          : 1;
+      const finalFontPx = baseFontPx * scaleDown;
+      ctx.font = buildFont(finalFontPx);
+
       const scaledWidths = lineWords.map((word) => ctx.measureText(word).width);
-      const scaledSpace = ctx.measureText(' ').width * 1.15;
+      const scaledSpace = ctx.measureText(' ').width * 1.18;
       const scaledTotal =
-        scaledWidths.reduce((a, b) => a + b, 0) + scaledSpace * Math.max(0, lineWords.length - 1);
+        scaledWidths.reduce((a, b) => a + b, 0) +
+        scaledSpace * Math.max(0, lineWords.length - 1);
+
+      const pillPadX = (isMinimalBox ? 22 : 26) * fontScale;
+      const pillH = Math.max(54 * fontScale, finalFontPx * 1.72);
+      const bgW = Math.min(maxContentW, scaledTotal + pillPadX * 2);
+
+      if (isMinimalBox) {
+        ctx.fillStyle = 'rgba(10,12,16,0.82)';
+        drawRoundedRect(ctx, (w - bgW) / 2, centerY - pillH / 2, bgW, pillH, 10 * fontScale);
+        ctx.fill();
+      } else if (isAccentBar) {
+        ctx.fillStyle = 'rgba(0,0,0,0.52)';
+        drawRoundedRect(ctx, (w - bgW) / 2, centerY - pillH / 2, bgW, pillH, 14 * fontScale);
+        ctx.fill();
+        ctx.fillStyle = highlightHex;
+        const barW = Math.max(5, 7 * fontScale);
+        const bx = rtl ? (w + bgW) / 2 - barW : (w - bgW) / 2;
+        drawRoundedRect(ctx, bx, centerY - pillH / 2, barW, pillH, 4 * fontScale);
+        ctx.fill();
+      } else if (isKaraokePop) {
+        ctx.fillStyle = 'rgba(0,0,0,0.44)';
+        drawRoundedRect(ctx, (w - bgW) / 2, centerY - pillH / 2, bgW, pillH, 18 * fontScale);
+        ctx.fill();
+      } else {
+        // bilingual_clean: crisp frosted dark pill
+        ctx.fillStyle = 'rgba(12,14,18,0.68)';
+        drawRoundedRect(ctx, (w - bgW) / 2, centerY - pillH / 2, bgW, pillH, 16 * fontScale);
+        ctx.fill();
+      }
 
       ctx.textAlign = 'left';
       let cursorX = rtl ? (w + scaledTotal) / 2 : (w - scaledTotal) / 2;
 
       lineWords.forEach((word, i) => {
         const ww = scaledWidths[i];
+        const isActive = capStyle.showActiveWordHighlight && i === activeWordInLine;
         if (rtl) {
           cursorX -= ww;
         }
-        ctx.shadowColor = 'rgba(0,0,0,0.85)';
-        ctx.shadowBlur = 10 * fontScale;
-        ctx.fillStyle = i === activeWordInLine ? '#FACC15' : '#FFFFFF';
-        ctx.fillText(word, cursorX, centerY);
+
+        if (isActive && isKaraokePop) {
+          // Bold active word pill without slow shadowBlur
+          const padH = 8 * fontScale;
+          ctx.fillStyle = highlightHex;
+          drawRoundedRect(
+            ctx,
+            cursorX - padH,
+            centerY - finalFontPx * 0.64,
+            ww + padH * 2,
+            finalFontPx * 1.28,
+            10 * fontScale
+          );
+          ctx.fill();
+          ctx.fillStyle = '#0D0E10';
+          ctx.fillText(word, cursorX, centerY);
+        } else {
+          if (isActive && isAccentBar) {
+            ctx.fillStyle = highlightHex;
+            drawRoundedRect(
+              ctx,
+              cursorX,
+              centerY + finalFontPx * 0.54,
+              ww,
+              Math.max(3, 5 * fontScale),
+              3 * fontScale
+            );
+            ctx.fill();
+          }
+          ctx.fillStyle = isActive ? highlightHex : '#FFFFFF';
+          ctx.fillText(word, cursorX, centerY);
+        }
+
         if (rtl) {
           cursorX -= scaledSpace;
         } else {
@@ -882,7 +982,9 @@ export async function renderReelToWebm(
   const canvas = document.createElement('canvas');
   canvas.width = options.width;
   canvas.height = options.height;
-  const ctx = canvas.getContext('2d');
+  const ctx =
+    canvas.getContext('2d', { alpha: false, desynchronized: true }) ??
+    canvas.getContext('2d');
   if (!ctx) {
     throw new Error('Could not initialize 2D canvas context.');
   }
@@ -891,12 +993,25 @@ export async function renderReelToWebm(
   const videoStream = canvas.captureStream(fps);
   const combinedStream = new MediaStream(videoStream.getVideoTracks());
 
-  // Mix optional synced podcast audio track with smooth 0.3s fade-in/out
+  // Mix optional synced podcast audio track (or sequential playlist audio tracks)
   let audioCtx: AudioContext | null = null;
   let audioSource: AudioBufferSourceNode | null = null;
-  const hasAudio = Boolean(options.audioBuffer);
+  const playlistAudioSources: AudioBufferSourceNode[] = [];
+  const playlistEntries =
+    Array.isArray(options.videoPlaylist) && options.videoPlaylist.length >= 2
+      ? options.videoPlaylist
+      : null;
+  const hasPlaylistAudio = Boolean(
+    playlistEntries && playlistEntries.some((entry) => Boolean(entry.audioBuffer))
+  );
+  const hasAudio = Boolean(options.audioBuffer) || (!options.audioBuffer && hasPlaylistAudio);
+  const trimStart = Math.max(0, options.trimStartSec ?? 0);
+  const trimEnd =
+    options.trimEndSec && options.trimEndSec > trimStart
+      ? options.trimEndSec
+      : undefined;
 
-  if (options.audioBuffer) {
+  if (options.audioBuffer || hasPlaylistAudio) {
     const AudioCtxCtor =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -914,11 +1029,36 @@ export async function renderReelToWebm(
       gainNode.gain.linearRampToValueAtTime(targetVol, now + 0.25);
       gainNode.gain.setValueAtTime(targetVol, Math.max(now + 0.3, now + playDur - 0.35));
       gainNode.gain.linearRampToValueAtTime(0.001, now + playDur);
-
-      audioSource = audioCtx.createBufferSource();
-      audioSource.buffer = options.audioBuffer;
-      audioSource.connect(gainNode);
       gainNode.connect(dest);
+
+      if (options.audioBuffer) {
+        audioSource = audioCtx.createBufferSource();
+        audioSource.buffer = options.audioBuffer;
+        audioSource.connect(gainNode);
+      } else if (playlistEntries) {
+        // Schedule each playlist clip's audio buffer back-to-back inside [trimStart, trimEnd]
+        const windowEnd = trimEnd ?? trimStart + playDur;
+        for (const entry of playlistEntries) {
+          if (!entry.audioBuffer) continue;
+          const overlapStart = Math.max(trimStart, entry.startSec);
+          const overlapEnd = Math.min(windowEnd, entry.endSec);
+          if (overlapEnd <= overlapStart + 0.05) continue;
+          const offsetInClip = Math.max(0, overlapStart - entry.startSec);
+          const maxClipLen = Math.max(0, entry.audioBuffer.duration - offsetInClip);
+          const playLen = Math.min(overlapEnd - overlapStart, maxClipLen);
+          if (playLen <= 0.05) continue;
+          const srcNode = audioCtx.createBufferSource();
+          srcNode.buffer = entry.audioBuffer;
+          srcNode.connect(gainNode);
+          playlistAudioSources.push(srcNode);
+          // Store relative timing on the node map below via parallel array
+          (srcNode as AudioBufferSourceNode & { _clipPlan?: [number, number, number] })._clipPlan = [
+            Math.max(0, overlapStart - trimStart),
+            offsetInClip,
+            playLen,
+          ];
+        }
+      }
 
       dest.stream.getAudioTracks().forEach((tr) => combinedStream.addTrack(tr));
     }
@@ -927,7 +1067,9 @@ export async function renderReelToWebm(
   let hasCapturedFallbackAudio = false;
   let attachedTempContainer: HTMLDivElement | null = null;
   const bgVideo =
-    typeof HTMLVideoElement !== 'undefined' && options.backgroundMedia instanceof HTMLVideoElement
+    !playlistEntries &&
+    typeof HTMLVideoElement !== 'undefined' &&
+    options.backgroundMedia instanceof HTMLVideoElement
       ? options.backgroundMedia
       : null;
   const detachTempVideo = () => {
@@ -940,8 +1082,9 @@ export async function renderReelToWebm(
       attachedTempContainer = null;
     }
   };
-  const seekVideoToStart = async (v: HTMLVideoElement) => {
-    if (v.currentTime <= 0.05) return;
+  const seekVideoToTime = async (v: HTMLVideoElement, desiredSec: number) => {
+    const target = v.duration > 0.2 ? Math.min(desiredSec, Math.max(0, v.duration - 0.1)) : desiredSec;
+    if (Math.abs(v.currentTime - target) <= 0.05) return;
     await new Promise<void>((resolve) => {
       let settled = false;
       const done = () => {
@@ -954,16 +1097,14 @@ export async function renderReelToWebm(
       const timer = window.setTimeout(done, 450);
       v.addEventListener('seeked', done, { once: true });
       try {
-        v.currentTime = 0;
+        v.currentTime = target;
       } catch {
         done();
       }
     });
   };
-  if (bgVideo) {
-    // Detached <video> elements get frame-throttled by Chromium/Safari during Canvas capture;
-    // temporarily host it in an offscreen hidden element so every decoded frame advances smoothly.
-    if (!bgVideo.isConnected && typeof document !== 'undefined' && document.body) {
+  const ensureHiddenHolder = () => {
+    if (!attachedTempContainer && typeof document !== 'undefined' && document.body) {
       const holder = document.createElement('div');
       holder.setAttribute('aria-hidden', 'true');
       holder.style.position = 'fixed';
@@ -974,14 +1115,53 @@ export async function renderReelToWebm(
       holder.style.opacity = '0.001';
       holder.style.pointerEvents = 'none';
       holder.style.overflow = 'hidden';
-      holder.appendChild(bgVideo);
       document.body.appendChild(holder);
       attachedTempContainer = holder;
     }
+    return attachedTempContainer;
+  };
+  let activePlaylistIdx = -1;
+  const findPlaylistEntryAt = (globalSec: number) => {
+    if (!playlistEntries) return null;
+    for (let i = 0; i < playlistEntries.length; i += 1) {
+      const entry = playlistEntries[i];
+      if (globalSec < entry.endSec || i === playlistEntries.length - 1) {
+        return { index: i, entry, localSec: Math.max(0, globalSec - entry.startSec) };
+      }
+    }
+    const lastIdx = playlistEntries.length - 1;
+    return { index: lastIdx, entry: playlistEntries[lastIdx], localSec: 0 };
+  };
+  if (playlistEntries) {
+    const holder = ensureHiddenHolder();
+    for (const entry of playlistEntries) {
+      entry.element.muted = true;
+      entry.element.loop = false;
+      entry.element.playsInline = true;
+      if (!entry.element.isConnected && holder) {
+        holder.appendChild(entry.element);
+      }
+    }
+    const firstMatch = findPlaylistEntryAt(trimStart);
+    if (firstMatch) {
+      activePlaylistIdx = firstMatch.index;
+      firstMatch.entry.element.preload = 'auto';
+      await seekVideoToTime(firstMatch.entry.element, firstMatch.localSec);
+      await firstMatch.entry.element.play().catch(() => {});
+    }
+  }
+  if (bgVideo) {
+    // Detached <video> elements get frame-throttled by Chromium/Safari during Canvas capture;
+    // temporarily host it in an offscreen hidden element so every decoded frame advances smoothly.
+    if (!bgVideo.isConnected) {
+      const holder = ensureHiddenHolder();
+      holder?.appendChild(bgVideo);
+    }
 
-    bgVideo.loop = true;
+    const trimSpan = trimEnd ? Math.max(0.5, trimEnd - trimStart) : script.durationSec;
+    bgVideo.loop = !trimEnd || (bgVideo.duration > 0.2 && bgVideo.duration <= trimSpan + 0.05);
     bgVideo.playsInline = true;
-    await seekVideoToStart(bgVideo);
+    await seekVideoToTime(bgVideo, trimStart);
 
     const wantsFallbackAudio = !options.audioBuffer && Boolean(options.skipStoryboardScenes);
     if (wantsFallbackAudio) {
@@ -1016,15 +1196,17 @@ export async function renderReelToWebm(
   }
 
   const effectiveHasAudio = hasAudio || hasCapturedFallbackAudio;
-  const candidateMimes = effectiveHasAudio
-    ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
-    : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
-  const preferredMime =
-    candidateMimes.find((m) => MediaRecorder.isTypeSupported(m)) ?? 'video/webm';
+  const formatChoice = pickBestRecorderFormat({
+    hasAudio: effectiveHasAudio,
+    preferMp4: options.preferMp4 !== false,
+    isTypeSupported: (m) => MediaRecorder.isTypeSupported(m),
+  });
+  const preferredMime = formatChoice.mimeType;
+  options.onFormatResolved?.(formatChoice);
 
   const recorder = new MediaRecorder(combinedStream, {
     mimeType: preferredMime,
-    videoBitsPerSecond: options.width >= 1080 ? 4_500_000 : 2_500_000,
+    videoBitsPerSecond: options.width >= 1080 ? 4_200_000 : 2_400_000,
     ...(effectiveHasAudio ? { audioBitsPerSecond: 128_000 } : {}),
   });
 
@@ -1046,10 +1228,29 @@ export async function renderReelToWebm(
     } catch {
       // ignore if already stopped
     }
+    for (const srcNode of playlistAudioSources) {
+      try {
+        srcNode.stop();
+      } catch {
+        // ignore if already stopped
+      }
+    }
     audioCtx?.close().catch(() => {});
   };
 
+  const pauseAllPlaylistVideos = () => {
+    if (!playlistEntries) return;
+    for (const entry of playlistEntries) {
+      entry.element.pause();
+      entry.element.muted = true;
+    }
+  };
+
   const fitMode = options.mediaFit ?? 'cover';
+  const activeCaptionStyle = options.captionStyle ?? DEFAULT_CAPTION_STYLE;
+  const initialPlaylistMedia = playlistEntries
+    ? findPlaylistEntryAt(trimStart)?.entry.element ?? options.backgroundMedia
+    : options.backgroundMedia;
   drawReelFrame(
     ctx,
     script,
@@ -1058,27 +1259,63 @@ export async function renderReelToWebm(
     options.height,
     options.topicTag,
     options.waveformPeaks,
-    options.backgroundMedia,
+    initialPlaylistMedia,
     options.backgroundDim,
     options.backgroundPlan,
     options.backgroundPlanDim,
-    options.backgroundMediaList,
+    playlistEntries ? undefined : options.backgroundMediaList,
     Boolean(options.skipStoryboardScenes),
-    fitMode
+    fitMode,
+    activeCaptionStyle
   );
+  // Start without a timeslice so MediaRecorder writes a single non-fragmented container
+  // with complete duration/index metadata instead of 250ms fMP4/WebM fragments.
   recorder.start();
   if (audioSource && options.audioBuffer) {
     const startOffset = Math.min(
-      Math.max(0, options.audioStartSec ?? 0),
+      Math.max(0, (options.audioStartSec ?? 0) + trimStart),
       Math.max(0, options.audioBuffer.duration - 0.5)
     );
     audioSource.start(0, startOffset, script.durationSec);
+  } else if (audioCtx && playlistAudioSources.length > 0) {
+    const baseTime = audioCtx.currentTime;
+    for (const srcNode of playlistAudioSources) {
+      const plan = (srcNode as AudioBufferSourceNode & { _clipPlan?: [number, number, number] })._clipPlan;
+      if (!plan) continue;
+      const [delaySec, offsetInClip, playLen] = plan;
+      try {
+        srcNode.start(baseTime + delaySec, offsetInClip, playLen);
+      } catch {
+        // ignore invalid schedule bounds
+      }
+    }
   }
 
   const durationMs = Math.max(1000, script.durationSec * 1000);
+  const frameIntervalMs = 1000 / Math.max(15, fps);
   const startMs = performance.now();
+  let frameIndex = 0;
   let lastVideoTime = bgVideo ? bgVideo.currentTime : 0;
-  let lastStallCheckMs = startMs;
+  let lastVideoProgressMs = startMs;
+  let lastPlaylistTime = 0;
+  let lastPlaylistProgressMs = startMs;
+  let prewarmedPlaylistIdx = -1;
+
+  const applyPlaybackAction = (
+    videoEl: HTMLVideoElement,
+    action: ReturnType<typeof resolveVideoPlaybackAction>
+  ) => {
+    if (action.type === 'play') {
+      videoEl.play().catch(() => {});
+    } else if (action.type === 'seek_and_play') {
+      try {
+        videoEl.currentTime = action.targetSec;
+      } catch {
+        // ignore seek error
+      }
+      videoEl.play().catch(() => {});
+    }
+  };
 
   await new Promise<void>((resolve, reject) => {
     let timerId = 0;
@@ -1095,6 +1332,7 @@ export async function renderReelToWebm(
           bgVideo.pause();
           bgVideo.muted = true;
         }
+        pauseAllPlaylistVideos();
         detachTempVideo();
         try {
           recorder.stop();
@@ -1109,26 +1347,100 @@ export async function renderReelToWebm(
       const nowMs = performance.now();
       const elapsedMs = nowMs - startMs;
       const elapsedSec = Math.min(script.durationSec, elapsedMs / 1000);
+      let frameMedia: CanvasBackgroundMedia | undefined = options.backgroundMedia;
 
-      // Watchdog: if the browser paused or stalled bgVideo mid-render, resume or sync currentTime
-      if (bgVideo && !bgVideo.ended) {
-        if (bgVideo.paused) {
-          bgVideo.muted = true;
-          bgVideo.play().catch(() => {});
-        } else if (nowMs - lastStallCheckMs > 300) {
-          const cur = bgVideo.currentTime;
-          if (Math.abs(cur - lastVideoTime) < 0.02 && bgVideo.duration > 0.2) {
-            const targetTime = elapsedSec % bgVideo.duration;
-            try {
-              if (Math.abs(targetTime - cur) > 0.2) {
-                bgVideo.currentTime = targetTime;
+      if (playlistEntries) {
+        const globalPosSec = trimStart + elapsedSec;
+        const match = findPlaylistEntryAt(globalPosSec);
+        if (match) {
+          const activeEl = match.entry.element;
+          frameMedia = activeEl;
+          if (match.index !== activePlaylistIdx) {
+            if (activePlaylistIdx >= 0 && playlistEntries[activePlaylistIdx]) {
+              playlistEntries[activePlaylistIdx].element.pause();
+            }
+            activePlaylistIdx = match.index;
+            if (Math.abs(activeEl.currentTime - match.localSec) > 0.15 && activeEl.duration > 0.2) {
+              try {
+                activeEl.currentTime = Math.min(match.localSec, Math.max(0, activeEl.duration - 0.08));
+              } catch {
+                // ignore seek error
               }
-            } catch {
-              // ignore seek error
+            }
+            activeEl.play().catch(() => {});
+            lastPlaylistTime = activeEl.currentTime;
+            lastPlaylistProgressMs = nowMs;
+          } else {
+            const cur = activeEl.currentTime;
+            if (Math.abs(cur - lastPlaylistTime) >= 0.02) {
+              lastPlaylistTime = cur;
+              lastPlaylistProgressMs = nowMs;
+            }
+            const action = resolveVideoPlaybackAction({
+              currentTimeSec: cur,
+              targetTimeSec: match.localSec,
+              durationSec: activeEl.duration || match.entry.durationSec,
+              paused: activeEl.paused,
+              ended: activeEl.ended,
+              stalledMs: nowMs - lastPlaylistProgressMs,
+            });
+            if (action.type !== 'none') {
+              applyPlaybackAction(activeEl, action);
+              if (action.type === 'seek_and_play') {
+                lastPlaylistTime = action.targetSec;
+                lastPlaylistProgressMs = nowMs;
+              }
             }
           }
-          lastVideoTime = bgVideo.currentTime;
-          lastStallCheckMs = nowMs;
+
+          // Pre-warm the next playlist clip ~1.2s before the cut so transitions don't freeze
+          const nextIdx = match.index + 1;
+          if (
+            nextIdx < playlistEntries.length &&
+            prewarmedPlaylistIdx !== nextIdx &&
+            match.entry.endSec - globalPosSec <= 1.2
+          ) {
+            prewarmedPlaylistIdx = nextIdx;
+            const nextEl = playlistEntries[nextIdx].element;
+            nextEl.preload = 'auto';
+            if (nextEl.currentTime > 0.15) {
+              try {
+                nextEl.currentTime = 0;
+              } catch {
+                // ignore prewarm seek error
+              }
+            }
+          }
+        }
+      } else if (bgVideo) {
+        const effectiveEnd =
+          trimEnd && bgVideo.duration > 0.2
+            ? Math.min(trimEnd, bgVideo.duration)
+            : bgVideo.duration || script.durationSec;
+        const span = Math.max(0.5, effectiveEnd - trimStart);
+        const cur = bgVideo.currentTime;
+        if (Math.abs(cur - lastVideoTime) >= 0.02) {
+          lastVideoTime = cur;
+          lastVideoProgressMs = nowMs;
+        }
+        const targetTime = trimStart + (elapsedSec % span);
+        const needsWrap = Boolean(trimEnd && bgVideo.duration > 0.2);
+        const action = resolveVideoPlaybackAction({
+          currentTimeSec: cur,
+          targetTimeSec: targetTime,
+          durationSec: effectiveEnd,
+          paused: bgVideo.paused,
+          ended: bgVideo.ended,
+          stalledMs: nowMs - lastVideoProgressMs,
+          loopToStartSec: needsWrap || bgVideo.ended ? trimStart : undefined,
+        });
+        if (action.type !== 'none') {
+          if (action.type === 'play') bgVideo.muted = true;
+          applyPlaybackAction(bgVideo, action);
+          if (action.type === 'seek_and_play') {
+            lastVideoTime = action.targetSec;
+            lastVideoProgressMs = nowMs;
+          }
         }
       }
 
@@ -1140,13 +1452,14 @@ export async function renderReelToWebm(
         options.height,
         options.topicTag,
         options.waveformPeaks,
-        options.backgroundMedia,
+        frameMedia,
         options.backgroundDim,
         options.backgroundPlan,
         options.backgroundPlanDim,
-        options.backgroundMediaList,
+        playlistEntries ? undefined : options.backgroundMediaList,
         Boolean(options.skipStoryboardScenes),
-        fitMode
+        fitMode,
+        activeCaptionStyle
       );
       options.onProgress?.(Math.min(1, elapsedMs / durationMs));
 
@@ -1155,7 +1468,16 @@ export async function renderReelToWebm(
         resolve();
         return;
       }
-      timerId = window.setTimeout(tick, Math.round(1000 / fps));
+
+      frameIndex += 1;
+      const delayMs = computeNextFrameDelayMs(frameIndex, frameIntervalMs, performance.now() - startMs);
+      if (typeof window.requestAnimationFrame === 'function' && document.visibilityState === 'visible') {
+        timerId = window.setTimeout(() => {
+          window.requestAnimationFrame(tick);
+        }, delayMs);
+      } else {
+        timerId = window.setTimeout(tick, Math.max(16, delayMs));
+      }
     };
 
     tick();
@@ -1167,6 +1489,7 @@ export async function renderReelToWebm(
     bgVideo.pause();
     bgVideo.muted = true;
   }
+  pauseAllPlaylistVideos();
   detachTempVideo();
   combinedStream.getTracks().forEach((tr) => tr.stop());
   options.onProgress?.(1);

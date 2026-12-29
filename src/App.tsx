@@ -27,6 +27,8 @@ import type {
   FlowLogEntry,
   PipelineNode,
   PlannedTopicItem,
+  PlatformPublishRecord,
+  PublishPlatform,
   ReelVideoScript,
   SourceItem,
   SubmissionStatus,
@@ -53,6 +55,7 @@ import {
 } from './utils/firestoreSync';
 import { getCopy } from './utils/i18n';
 import { buildClipFromCampaignSource } from './utils/postPack';
+import { resolveAutomationConfig } from './utils/automationHelpers';
 import { parseLaunchAction } from './utils/pwa';
 import { findBestSourceForTheme } from './utils/sourceCategories';
 import { clearState, loadState, saveState } from './utils/storage';
@@ -797,6 +800,54 @@ export default function App() {
     notify(`Submission marked "${submissionStatus}".`, 'success');
   }
 
+  function handleUpdateClipPublishStatus(
+    clipId: string,
+    patch: Partial<Record<PublishPlatform, PlatformPublishRecord>>
+  ) {
+    const targetClip = state.clips.find((c) => c.id === clipId);
+    const autoCfg = resolveAutomationConfig(state.settings);
+    if (
+      autoCfg.webhookEnabled &&
+      autoCfg.alertOnPublishFailure &&
+      autoCfg.webhookUrl.startsWith('https://')
+    ) {
+      (Object.entries(patch) as Array<[PublishPlatform, PlatformPublishRecord]>).forEach(
+        ([platform, rec]) => {
+          if (rec?.state === 'error') {
+            fetch('/api/automation/webhook', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                webhookUrl: autoCfg.webhookUrl,
+                event: 'publish_failed',
+                title: `Publish failed on ${platform}`,
+                message: rec.message || `Clip "${targetClip?.hook ?? clipId}" failed to publish.`,
+                clipId,
+                platform,
+                campaignName: targetClip?.campaignName,
+              }),
+            }).catch(() => {});
+          }
+        }
+      );
+    }
+
+    setState((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === clipId
+          ? {
+              ...c,
+              publishStatus: {
+                ...(c.publishStatus ?? {}),
+                ...patch,
+              },
+            }
+          : c
+      ),
+    }));
+  }
+
   function handleDeleteClip(clipId: string) {
     setState((prev) => ({
       ...prev,
@@ -972,6 +1023,7 @@ export default function App() {
             onBulkUpdateClipStatus={handleBulkUpdateClipStatus}
             onBulkDeleteClips={handleBulkDeleteClips}
             onUpdateSubmissionStatus={handleUpdateSubmissionStatus}
+            onUpdateClipPublishStatus={handleUpdateClipPublishStatus}
             onDeleteClip={handleDeleteClip}
             onNavigate={setActiveScreen}
             onNotify={notify}
@@ -1004,13 +1056,19 @@ export default function App() {
               }));
               notify(
                 state.settings.uiLanguage === 'ar'
-                  ? `تم إنشاء مقطع جديد للمراجعة (${clip.scheduleSlot}).`
-                  : `Created new Review clip from "${clip.sourceTitle}" (${clip.scheduleSlot}).`,
+                  ? clip.status === 'scheduled'
+                    ? `تم جدولة المقطع تلقائياً (${clip.scheduleSlot}).`
+                    : `تم إنشاء مقطع جديد للمراجعة (${clip.scheduleSlot}).`
+                  : clip.status === 'scheduled'
+                    ? `Auto-scheduled clip from "${clip.sourceTitle}" (${clip.scheduleSlot}).`
+                    : `Created new Review clip from "${clip.sourceTitle}" (${clip.scheduleSlot}).`,
                 'success'
               );
             }}
             onOpenDashboard={() => setActiveScreen('dashboard')}
             onOpenTopicAutomation={() => setTopicModalOpen(true)}
+            onUpdateSettings={handleUpdateSettings}
+            onOpenSettings={() => setActiveScreen('settings')}
             onMarkRunComplete={() =>
               setState((prev) => ({ ...prev, lastRunAt: `Today, ${nowHHMM()}` }))
             }

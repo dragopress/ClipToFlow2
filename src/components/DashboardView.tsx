@@ -34,6 +34,8 @@ import type {
   ClipStatus,
   CustomTopic,
   FlowLogEntry,
+  PlatformPublishRecord,
+  PublishPlatform,
   SocialPlatformId,
   SourceItem,
   SubmissionStatus,
@@ -66,7 +68,9 @@ import {
   renderReelToWebm,
 } from '../utils/videoRenderer';
 import type { AiDecisionVerdict } from '../utils/aiHelpers';
+import { computeDeadlineAlerts } from '../utils/publishHelpers';
 import { AiDecisionBadge } from './AiDecisionBadge';
+import { BatchPublishModal } from './BatchPublishModal';
 import { PublishClipModal } from './PublishClipModal';
 import { QuickShareModal } from './QuickShareModal';
 import { ReelPreview } from './ReelPreview';
@@ -106,6 +110,10 @@ interface DashboardViewProps {
   onBulkUpdateClipStatus?: (clipIds: string[], status: ClipStatus) => void;
   onBulkDeleteClips?: (clipIds: string[]) => void;
   onUpdateSubmissionStatus: (clipId: string, submissionStatus: SubmissionStatus) => void;
+  onUpdateClipPublishStatus?: (
+    clipId: string,
+    patch: Partial<Record<PublishPlatform, PlatformPublishRecord>>
+  ) => void;
   onDeleteClip: (clipId: string) => void;
   onNavigate: (screen: AppScreen) => void;
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
@@ -149,6 +157,7 @@ export function DashboardView({
   onBulkUpdateClipStatus,
   onBulkDeleteClips,
   onUpdateSubmissionStatus,
+  onUpdateClipPublishStatus,
   onDeleteClip,
   onNavigate,
   onNotify,
@@ -156,6 +165,7 @@ export function DashboardView({
   const isAr = uiLanguage === 'ar';
   const [previewClip, setPreviewClip] = useState<ClipItem | null>(null);
   const [directPublishClip, setDirectPublishClip] = useState<ClipItem | null>(null);
+  const [batchPublishOpen, setBatchPublishOpen] = useState(false);
   const [quickShareClip, setQuickShareClip] = useState<ClipItem | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'review' | 'scheduled' | 'published' | 'rejected'>('all');
@@ -247,6 +257,7 @@ export function DashboardView({
   }, [clips]);
 
   const payoutSummary = useMemo(() => computePayoutSummary(clips), [clips]);
+  const deadlineAlerts = useMemo(() => computeDeadlineAlerts(clips, nowMs), [clips, nowMs]);
 
   const visibleClips = useMemo(() => {
     if (statusFilter === 'all') return clips;
@@ -644,6 +655,49 @@ export function DashboardView({
         </div>
       </section>
 
+      {/* Campaign Deadline Alerts Banner */}
+      {deadlineAlerts.length > 0 && (
+        <section
+          aria-label={isAr ? 'تنبيهات مواعيد تسليم الحملات' : 'Campaign deadline alerts'}
+          className="rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Clock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="font-semibold text-amber-900 dark:text-amber-200">
+                {isAr
+                  ? `${deadlineAlerts.length} حملات بانتظار تسليم الرابط المباشر`
+                  : `${deadlineAlerts.length} published campaign clip${deadlineAlerts.length === 1 ? '' : 's'} awaiting link submission`}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-amber-800 dark:text-amber-300">
+                {deadlineAlerts.slice(0, 3).map((alert) => (
+                  <span key={alert.clipId} className="inline-flex items-center gap-1.5">
+                    <span className="font-medium truncate max-w-[180px]">
+                      {alert.campaignName || alert.hook}
+                    </span>
+                    <span
+                      dir="ltr"
+                      className={`font-mono font-semibold ${
+                        alert.expired ? 'text-red-700 dark:text-red-400' : ''
+                      }`}
+                    >
+                      {alert.expired ? copy.deadlineExpired : alert.label}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSubmissionStatus(alert.clipId, 'submitted')}
+                      className="underline font-semibold hover:opacity-80 cursor-pointer"
+                    >
+                      {isAr ? 'تم التسليم' : 'Mark sent'}
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Main Two-Column Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Reels Review & Lifecycle Queue */}
@@ -799,6 +853,14 @@ export function DashboardView({
                       <Film className="w-3.5 h-3.5" aria-hidden="true" />
                     )}
                     {isAr ? 'إنتاج الكل (.zip)' : 'Batch Render (.zip)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBatchPublishOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:opacity-90 font-semibold cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                    {isAr ? 'نشر الكل' : 'Batch Publish'}
                   </button>
                   <button
                     type="button"
@@ -1077,6 +1139,49 @@ export function DashboardView({
                         </button>
                       </div>
                     </div>
+
+                    {/* Live Per-Platform Publish Status Badges */}
+                    {clip.publishStatus && Object.keys(clip.publishStatus).length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                        {(['instagram', 'tiktok', 'youtube'] as const).map((p) => {
+                          const rec = clip.publishStatus?.[p];
+                          if (!rec) return null;
+                          const label = p === 'instagram' ? 'IG' : p === 'tiktok' ? 'TT' : 'YT';
+                          const tone =
+                            rec.state === 'published'
+                              ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                              : rec.state === 'error'
+                                ? 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                                : 'border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300';
+                          const stateWord =
+                            rec.state === 'published'
+                              ? 'live'
+                              : rec.state === 'sent_to_inbox'
+                                ? 'draft'
+                                : rec.state;
+                          return rec.permalink && isSafeHttpUrl(rec.permalink) ? (
+                            <a
+                              key={p}
+                              href={rec.permalink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-semibold hover:underline ${tone}`}
+                            >
+                              {label}: {stateWord}
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          ) : (
+                            <span
+                              key={p}
+                              title={rec.message}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-semibold ${tone}`}
+                            >
+                              {label}: {stateWord}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {/* Content Rewards Campaign Payout & 30m Timer Row */}
                     {clip.status === 'published' && (clip.campaignName || clip.cpmUsd || clip.submissionDeadlineAt) && (
@@ -1623,10 +1728,11 @@ export function DashboardView({
         </div>
       )}
 
-      {/* Direct Publish to Instagram / TikTok Modal */}
+      {/* Direct Publish to Instagram / TikTok / YouTube Modal */}
       {directPublishClip && (
         <PublishClipModal
           clip={directPublishClip}
+          source={sources?.find((s) => s.id === directPublishClip.sourceId) ?? null}
           isAr={isAr}
           bannedWords={bannedWords}
           neutralReplacements={neutralReplacements}
@@ -1640,8 +1746,25 @@ export function DashboardView({
               permalink,
               startTimer: true,
             });
-            setDirectPublishClip(null);
           }}
+          onUpdatePublishStatus={onUpdateClipPublishStatus}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Batch Publish Queue Modal */}
+      {batchPublishOpen && selectedIds.size > 0 && (
+        <BatchPublishModal
+          clips={clips.filter((c) => selectedIds.has(c.id))}
+          isAr={isAr}
+          onClose={() => setBatchPublishOpen(false)}
+          onPublished={(clipId, permalink) => {
+            onUpdateClipStatus(clipId, 'published', {
+              permalink,
+              startTimer: true,
+            });
+          }}
+          onUpdatePublishStatus={onUpdateClipPublishStatus}
           onNotify={onNotify}
         />
       )}

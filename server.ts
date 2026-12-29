@@ -50,6 +50,9 @@ import {
   type OAuthProviderId,
 } from './server/oauthHelpers.ts';
 import { registerAiFeatureRoutes } from './server/aiFeatures.ts';
+import { registerAutomationRoutes } from './server/automationRoutes.ts';
+import { registerPublishRoutes } from './server/publishRoutes.ts';
+import { registerVideoNormalizeRoute } from './server/videoNormalizeRoute.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -112,7 +115,33 @@ async function startServer() {
   const app = express();
   // Trust Nginx reverse proxy so Secure + SameSite=None OAuth cookies persist in iframe
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '100kb' }));
+  const defaultJsonParser = express.json({ limit: '100kb' });
+  const transcriptJsonParser = express.json({ limit: '512kb' });
+  const routeScopedJsonPaths = new Set([
+    '/api/ai/analyze-doc',
+    '/api/ai/semantic-match',
+    '/api/ai/transcribe',
+    '/api/video/normalize-reels',
+  ]);
+  const transcriptJsonPaths = new Set([
+    '/api/find-moments',
+    '/api/find-moments-from-link',
+  ]);
+  app.use((req, res, next) => {
+    const normalizedPath = req.path.replace(/\/+$/, '').toLowerCase();
+    if (
+      routeScopedJsonPaths.has(normalizedPath) ||
+      normalizedPath.startsWith('/api/video/compose-')
+    ) {
+      next();
+      return;
+    }
+    if (transcriptJsonPaths.has(normalizedPath)) {
+      transcriptJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   const SESSION_COOKIE_OPTS = {
     httpOnly: true,
@@ -387,249 +416,10 @@ async function startServer() {
     res.json({ redirectUri, providers });
   });
 
-  app.get('/api/publish/readiness', (req, res) => {
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const sessionId = cookies[SESSION_COOKIE_NAME];
-    const igRec = getProviderSessionRecord(sessionId, 'instagram');
-    const ttRec = getProviderSessionRecord(sessionId, 'tiktok');
-    const ytRec = getProviderSessionRecord(sessionId, 'youtube');
-    res.json({
-      instagram: {
-        connected: Boolean(igRec?.accessToken),
-        ready: Boolean(igRec?.accessToken && igRec.account.instagramBusinessAccountId),
-        displayName: igRec?.account.displayName ?? null,
-        accountId: igRec?.account.instagramBusinessAccountId ?? null,
-        pageName: igRec?.account.pageName ?? null,
-      },
-      tiktok: {
-        connected: Boolean(ttRec?.accessToken),
-        ready: Boolean(ttRec?.accessToken),
-        displayName: ttRec?.account.displayName ?? null,
-        accountId: ttRec?.account.accountId ?? null,
-      },
-      youtube: {
-        connected: Boolean(ytRec?.accessToken),
-        ready: Boolean(ytRec?.accessToken),
-        displayName: ytRec?.account.displayName ?? null,
-        accountId: ytRec?.account.accountId ?? null,
-      },
-    });
-  });
-
+  registerPublishRoutes(app);
+  registerAutomationRoutes(app);
   registerAiFeatureRoutes(app);
-
-  app.post('/api/publish/instagram', async (req, res) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ error: 'Forbidden origin' });
-      return;
-    }
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const igRec = getProviderSessionRecord(cookies[SESSION_COOKIE_NAME], 'instagram');
-    if (!igRec?.accessToken) {
-      res.status(401).json({
-        error: 'Instagram is not connected. Open Settings → Account Connections to sign in.',
-      });
-      return;
-    }
-    const igUserId = igRec.account.instagramBusinessAccountId;
-    if (!igUserId) {
-      res.status(400).json({
-        error: 'No Instagram Business account is linked to your selected Facebook Page.',
-      });
-      return;
-    }
-    const body = req.body ?? {};
-    const mediaUrlRaw = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : '';
-    const mediaType = body.mediaType === 'image' ? 'image' : 'video';
-    const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 2200) : '';
-    const urlCheck = validatePublicCampaignUrl(mediaUrlRaw);
-    if (!urlCheck.ok || !urlCheck.normalized || !urlCheck.normalized.startsWith('https://')) {
-      res.status(400).json({
-        error: 'Provide a public https:// media URL (MP4 for Reels or JPG/PNG for posts).',
-      });
-      return;
-    }
-    const pageToken =
-      (igRec.account.pageId && igRec.pageTokens?.[igRec.account.pageId]) || igRec.accessToken;
-
-    try {
-      const containerParams = new URLSearchParams();
-      containerParams.set('caption', caption);
-      containerParams.set('access_token', pageToken);
-      if (mediaType === 'image') {
-        containerParams.set('image_url', urlCheck.normalized);
-      } else {
-        containerParams.set('media_type', 'REELS');
-        containerParams.set('video_url', urlCheck.normalized);
-        containerParams.set('share_to_feed', 'true');
-      }
-
-      const createRes = await fetch(
-        `https://graph.facebook.com/v22.0/${encodeURIComponent(igUserId)}/media`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: containerParams.toString(),
-        }
-      );
-      const createData = (await createRes.json().catch(() => ({}))) as {
-        id?: string;
-        error?: { message?: string };
-      };
-      if (!createRes.ok || !createData.id) {
-        res.status(502).json({
-          error:
-            createData.error?.message ||
-            'Instagram rejected the media container. Verify the URL is publicly accessible and instagram_content_publish permission is granted.',
-        });
-        return;
-      }
-
-      const publishParams = new URLSearchParams();
-      publishParams.set('creation_id', createData.id);
-      publishParams.set('access_token', pageToken);
-      const pubRes = await fetch(
-        `https://graph.facebook.com/v22.0/${encodeURIComponent(igUserId)}/media_publish`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: publishParams.toString(),
-        }
-      );
-      const pubData = (await pubRes.json().catch(() => ({}))) as {
-        id?: string;
-        error?: { message?: string };
-      };
-      if (!pubRes.ok || !pubData.id) {
-        res.status(202).json({
-          ok: true,
-          pending: true,
-          containerId: createData.id,
-          message:
-            pubData.error?.message ||
-            'Instagram is still processing this video container. Check your Instagram account shortly.',
-        });
-        return;
-      }
-
-      let permalink: string | undefined;
-      try {
-        const linkRes = await fetch(
-          `https://graph.facebook.com/v22.0/${encodeURIComponent(pubData.id)}?fields=permalink&access_token=${encodeURIComponent(pageToken)}`
-        );
-        const linkData = (await linkRes.json().catch(() => ({}))) as { permalink?: string };
-        if (typeof linkData.permalink === 'string' && linkData.permalink.startsWith('https://')) {
-          permalink = linkData.permalink;
-        }
-      } catch {
-        // Optional permalink lookup
-      }
-
-      res.json({
-        ok: true,
-        id: pubData.id,
-        containerId: createData.id,
-        permalink,
-      });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to reach Instagram Graph API.',
-      });
-    }
-  });
-
-  app.post('/api/publish/tiktok', async (req, res) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ error: 'Forbidden origin' });
-      return;
-    }
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const ttRec = getProviderSessionRecord(cookies[SESSION_COOKIE_NAME], 'tiktok');
-    if (!ttRec?.accessToken) {
-      res.status(401).json({
-        error: 'TikTok is not connected. Open Settings → Account Connections to sign in.',
-      });
-      return;
-    }
-    const body = req.body ?? {};
-    const mediaUrlRaw = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : '';
-    const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 2200) : '';
-    const mode = body.mode === 'direct' ? 'direct' : 'draft';
-    const privacyLevel =
-      body.privacyLevel === 'PUBLIC_TO_EVERYONE' ||
-      body.privacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
-      body.privacyLevel === 'SELF_ONLY'
-        ? body.privacyLevel
-        : 'SELF_ONLY';
-
-    const urlCheck = validatePublicCampaignUrl(mediaUrlRaw);
-    if (!urlCheck.ok || !urlCheck.normalized || !urlCheck.normalized.startsWith('https://')) {
-      res.status(400).json({
-        error: 'Provide a public https:// MP4 video URL from a verified domain.',
-      });
-      return;
-    }
-
-    const endpoint =
-      mode === 'direct'
-        ? 'https://open.tiktokapis.com/v2/post/publish/video/init/'
-        : 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/';
-
-    const payload =
-      mode === 'direct'
-        ? {
-            post_info: {
-              title: caption,
-              privacy_level: privacyLevel,
-              disable_duet: false,
-              disable_comment: false,
-              disable_stitch: false,
-            },
-            source_info: {
-              source: 'PULL_FROM_URL',
-              video_url: urlCheck.normalized,
-            },
-          }
-        : {
-            source_info: {
-              source: 'PULL_FROM_URL',
-              video_url: urlCheck.normalized,
-            },
-          };
-
-    try {
-      const apiRes = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${ttRec.accessToken}`,
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = (await apiRes.json().catch(() => ({}))) as {
-        data?: { publish_id?: string };
-        error?: { code?: string; message?: string };
-      };
-      if (!apiRes.ok || (data.error?.code && data.error.code !== 'ok')) {
-        res.status(502).json({
-          error:
-            data.error?.message ||
-            'TikTok rejected the publish request. Verify video.publish/video.upload scopes and domain verification.',
-        });
-        return;
-      }
-      res.json({
-        ok: true,
-        publishId: data.data?.publish_id ?? null,
-        mode,
-        status: mode === 'draft' ? 'sent_to_inbox' : 'processing',
-      });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to reach TikTok Content Posting API.',
-      });
-    }
-  });
+  registerVideoNormalizeRoute(app);
 
   app.post('/api/auth/:provider/config', (req, res) => {
     if (!isAllowedRequestOrigin(req.headers.origin)) {
@@ -3253,6 +3043,34 @@ Rules: NEVER declare a winner, mock either side, or use clickbait. ${langRule}`,
       ])
     );
   });
+
+  app.use(
+    (
+      err: { status?: number; statusCode?: number; type?: string; message?: string },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (req.path.startsWith('/api/')) {
+        const status = err?.status ?? err?.statusCode;
+        if (err?.type === 'entity.too.large' || status === 413) {
+          res.status(413).json({
+            error: 'Request payload is too large. Reduce the file or audio size and try again.',
+          });
+          return;
+        }
+        if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && status === 400)) {
+          res.status(400).json({ error: 'Invalid JSON request body.' });
+          return;
+        }
+      }
+      next(err);
+    }
+  );
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

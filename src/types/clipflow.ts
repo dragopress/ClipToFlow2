@@ -77,6 +77,24 @@ export type SubmissionStatus =
   | 'paid'
   | 'rejected';
 
+export type PublishPlatform = 'instagram' | 'tiktok' | 'youtube';
+
+export type PlatformPublishState =
+  | 'queued'
+  | 'uploading'
+  | 'processing'
+  | 'sent_to_inbox'
+  | 'published'
+  | 'error';
+
+export interface PlatformPublishRecord {
+  state: PlatformPublishState;
+  remoteId?: string;
+  permalink?: string;
+  message?: string;
+  updatedAt: string;
+}
+
 export interface ClipItem {
   id: string;
   sourceId: string;
@@ -108,6 +126,7 @@ export interface ClipItem {
   customTopicId?: string;
   customTopicLabel?: string;
   customTopicTag?: string;
+  publishStatus?: Partial<Record<PublishPlatform, PlatformPublishRecord>>;
 }
 
 export interface MomentCandidate {
@@ -283,6 +302,19 @@ export interface PlatformLoginState {
   signedInAt?: string;
 }
 
+export interface AutomationConfig {
+  autoScoreDecision: boolean;
+  autoTranscribeSource: boolean;
+  autoFixNeutralityAndTags: boolean;
+  autoPickBestSlot: boolean;
+  autoApproveEnabled: boolean;
+  autoApproveThreshold: number;
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  alertOnDeadline: boolean;
+  alertOnPublishFailure: boolean;
+}
+
 export interface ClipFlowSettings {
   theme: ThemePreference;
   autoTopicLock: boolean;
@@ -299,6 +331,7 @@ export interface ClipFlowSettings {
   socialLinks?: Record<SocialPlatformId, string>;
   aiLinks?: Record<AiPlatformId, string>;
   connectedLogins?: Partial<Record<SocialPlatformId | AiPlatformId, PlatformLoginState>>;
+  automation?: AutomationConfig;
 }
 
 export interface NeutralityMatch {

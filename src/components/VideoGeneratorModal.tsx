@@ -62,6 +62,10 @@ import {
   resolveTopicFocusForSource,
 } from '../utils/sourceCategories';
 import {
+  encodeTrimmedMonoWav16k,
+  syncTranscriptToScenes,
+} from '../utils/publishHelpers';
+import {
   buildDefaultScriptFromClip,
   type CanvasBackgroundMedia,
   computeWaveformPeaks,
@@ -92,9 +96,32 @@ import {
 } from '../utils/referenceMaterials';
 import { downloadBlob } from '../utils/storage';
 import type { AiDecisionVerdict } from '../utils/aiHelpers';
+import {
+  type CaptionStyleConfig,
+  clampTrimWindow,
+  DEFAULT_CAPTION_STYLE,
+  type ExportContainerPreference,
+  rescaleScenesToDuration,
+  updateSceneBoundary,
+} from '../utils/videoEditor';
+import {
+  canAddVideoToPlaylist,
+  computePlaylistTimeline,
+  type PlaylistSegment,
+  reorderPlaylistItem,
+  resolvePlaylistFrame,
+  type VideoPlaylistItem,
+} from '../utils/videoPlaylist';
+import {
+  buildAssSubtitles,
+  buildComposeClipPlan,
+  renderBrandOverlayPng,
+} from '../utils/serverVideoExport';
 import { AiDecisionBadge } from './AiDecisionBadge';
 import { SearchGroundingPanel } from './SearchGroundingPanel';
 import { SlideshowGeneratorPanel } from './SlideshowGeneratorPanel';
+import { VideoPlaylistStrip } from './VideoPlaylistStrip';
+import { VideoStudioEditorStrip } from './VideoStudioEditorStrip';
 
 interface VideoGeneratorModalProps {
   initialClip?: ClipItem | null;
@@ -325,6 +352,7 @@ export function VideoGeneratorModal({
   const [audioError, setAudioError] = useState<string | null>(null);
   const [decodingAudio, setDecodingAudio] = useState(false);
   const [synthesizingAudio, setSynthesizingAudio] = useState(false);
+  const [transcribingAudio, setTranscribingAudio] = useState(false);
   const [voicePreviewEnabled, setVoicePreviewEnabled] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
@@ -337,12 +365,32 @@ export function VideoGeneratorModal({
   const [isPlayingPreview, setIsPlayingPreview] = useState(true);
 
   const [rendering, setRendering] = useState(false);
+  const [normalizingReels, setNormalizingReels] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [renderedBlob, setRenderedBlob] = useState<Blob | null>(null);
-  const [renderedExt, setRenderedExt] = useState<string>('.webm');
-  const [exportFormat, setExportFormat] = useState<ExportAspectMode>('vertical_9_16');
+  const [renderedExt, setRenderedExt] = useState<string>('.mp4');
+  const [renderedDurationSec, setRenderedDurationSec] = useState<number | null>(null);
+  const [exportFormat, setExportFormat] = useState<ExportAspectMode>('original');
+  const [exportContainer, setExportContainer] = useState<ExportContainerPreference>('mp4');
+  const [captionStyle, setCaptionStyle] = useState<CaptionStyleConfig>(DEFAULT_CAPTION_STYLE);
+  const [trimStartSec, setTrimStartSec] = useState(0);
+  const [trimEndSec, setTrimEndSec] = useState<number | null>(null);
+  const mp4Supported = useMemo(() => {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+      return false;
+    }
+    try {
+      return (
+        MediaRecorder.isTypeSupported('video/mp4;codecs=avc1.42E01E,mp4a.40.2') ||
+        MediaRecorder.isTypeSupported('video/mp4;codecs=avc1') ||
+        MediaRecorder.isTypeSupported('video/mp4')
+      );
+    } catch {
+      return false;
+    }
+  }, []);
   const [exportingPack, setExportingPack] = useState(false);
 
   // Speaker photo / video background state
@@ -361,6 +409,13 @@ export function VideoGeneratorModal({
   const [preferAiWithMedia, setPreferAiWithMedia] = useState(false);
   const [cycleCampaignPhotos, setCycleCampaignPhotos] = useState(true);
   const [campaignImageEls, setCampaignImageEls] = useState<HTMLImageElement[]>([]);
+  const [videoPlaylist, setVideoPlaylist] = useState<VideoPlaylistItem[]>([]);
+  const [addingPlaylistAll, setAddingPlaylistAll] = useState(false);
+  const [activePlaylistItemId, setActivePlaylistItemId] = useState<string | null>(null);
+  const playlistElsRef = useRef<
+    Map<string, { element: HTMLVideoElement; audioBuffer: AudioBuffer | null }>
+  >(new Map());
+  const playlistUrlsRef = useRef<Set<string>>(new Set());
 
   // Transcript-driven procedural 9:16 AI background visuals state
   const [visualPlan, setVisualPlan] = useState<VisualBackgroundPlan | null>(null);
@@ -555,9 +610,51 @@ export function VideoGeneratorModal({
   }, [useOriginalFormat, bgVideoDims]);
   const isLandscapePreview = previewDims.width > previewDims.height;
 
+  const playlistSourceId = selectedSourceId || activeSource?.id || 'local-upload';
+  const playlistTimeline = useMemo(
+    () => computePlaylistTimeline(videoPlaylist, 8),
+    [videoPlaylist]
+  );
+  const hasMultiVideoPlaylist = videoPlaylist.length >= 2;
+  const lockedPlaylistSourceLabel = useMemo(() => {
+    if (videoPlaylist.length === 0) return '';
+    const sid = videoPlaylist[0].sourceId;
+    if (sid === 'local-upload') return isAr ? 'ملفات محلية' : 'Local upload';
+    return sources.find((s) => s.id === sid)?.title ?? sid;
+  }, [videoPlaylist, sources, isAr]);
+
+  const sourceDurationSec = useMemo(() => {
+    if (hasMultiVideoPlaylist && playlistTimeline.totalDurationSec > 1) {
+      return Math.min(180, playlistTimeline.totalDurationSec);
+    }
+    if (
+      bgMediaKind === 'video' &&
+      typeof HTMLVideoElement !== 'undefined' &&
+      bgMediaEl instanceof HTMLVideoElement &&
+      Number.isFinite(bgMediaEl.duration) &&
+      bgMediaEl.duration > 1
+    ) {
+      return Math.min(180, Math.round(bgMediaEl.duration * 10) / 10);
+    }
+    if (audioBuffer && Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 1) {
+      return Math.min(180, Math.round(audioBuffer.duration * 10) / 10);
+    }
+    return Math.max(12, durationSec, script.durationSec);
+  }, [hasMultiVideoPlaylist, playlistTimeline.totalDurationSec, bgMediaKind, bgMediaEl, audioBuffer, durationSec, script.durationSec]);
+
+  const activeTrim = useMemo(
+    () => clampTrimWindow(trimStartSec, trimEndSec ?? (hasMultiVideoPlaylist ? sourceDurationSec : durationSec), sourceDurationSec, 1),
+    [trimStartSec, trimEndSec, hasMultiVideoPlaylist, durationSec, sourceDurationSec]
+  );
+  const isVideoTrimmed =
+    activeTrim.startSec > 0.05 ||
+    (bgMediaKind === 'video' && activeTrim.endSec < sourceDurationSec - 0.15);
+
   // Live animated canvas preview loop (ref avoids 60fps React re-renders)
   useEffect(() => {
-    if (videoUrl) return;
+    // Pause preview loop during export so it never competes with renderReelToWebm
+    // over the same HTMLVideoElement instances, decoder pipeline, or main thread.
+    if (videoUrl || rendering) return;
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -565,13 +662,57 @@ export function VideoGeneratorModal({
 
     const topicTag = activeTopicTag;
     let rafId = 0;
+    let lastPreviewClipId: string | null = null;
     const startRef = performance.now() - previewTimeRef.current * 1000;
+    const previewBgVideo =
+      !hasMultiVideoPlaylist &&
+      typeof HTMLVideoElement !== 'undefined' &&
+      bgMediaEl instanceof HTMLVideoElement
+        ? bgMediaEl
+        : null;
+
+    const resolveActiveFrameMedia = (tSec: number): CanvasBackgroundMedia => {
+      if (!hasMultiVideoPlaylist) return bgMediaEl;
+      const match = resolvePlaylistFrame(playlistTimeline.segments, activeTrim.startSec + tSec);
+      if (!match) return bgMediaEl;
+      const entry = playlistElsRef.current.get(match.segment.item.id);
+      if (!entry) return bgMediaEl;
+      if (lastPreviewClipId !== match.segment.item.id) {
+        if (lastPreviewClipId) {
+          playlistElsRef.current.get(lastPreviewClipId)?.element.pause();
+        }
+        lastPreviewClipId = match.segment.item.id;
+        setActivePlaylistItemId(match.segment.item.id);
+        try {
+          entry.element.currentTime = match.localTimeSec;
+        } catch {
+          // ignore seek error
+        }
+        if (isPlayingPreview) {
+          entry.element.play().catch(() => {});
+        }
+      } else if (isPlayingPreview && entry.element.paused) {
+        entry.element.play().catch(() => {});
+      }
+      return entry.element;
+    };
 
     const frame = (now: number) => {
       const nextTime = isPlayingPreview
         ? ((now - startRef) / 1000) % Math.max(1, script.durationSec)
         : previewTimeRef.current;
       previewTimeRef.current = nextTime;
+      const frameMedia = resolveActiveFrameMedia(nextTime);
+      if (previewBgVideo && isPlayingPreview && previewBgVideo.duration > 0.2) {
+        const effEnd = Math.min(activeTrim.endSec, previewBgVideo.duration);
+        if (previewBgVideo.currentTime < activeTrim.startSec - 0.15 || previewBgVideo.currentTime >= effEnd - 0.05) {
+          try {
+            previewBgVideo.currentTime = activeTrim.startSec;
+          } catch {
+            // ignore seek error
+          }
+        }
+      }
       drawReelFrame(
         ctx,
         script,
@@ -580,13 +721,14 @@ export function VideoGeneratorModal({
         canvas.height,
         topicTag,
         waveformPeaks,
-        bgMediaEl,
+        frameMedia,
         bgDim,
         visualPlan,
         visualPlanDim,
-        activeBgMediaList,
+        hasMultiVideoPlaylist ? undefined : activeBgMediaList,
         skipStoryboardScenes,
-        activeMediaFit
+        activeMediaFit,
+        captionStyle
       );
       if (isPlayingPreview) {
         rafId = window.requestAnimationFrame(frame);
@@ -601,20 +743,21 @@ export function VideoGeneratorModal({
       canvas.height,
       topicTag,
       waveformPeaks,
-      bgMediaEl,
+      resolveActiveFrameMedia(previewTimeRef.current),
       bgDim,
       visualPlan,
       visualPlanDim,
-      activeBgMediaList,
+      hasMultiVideoPlaylist ? undefined : activeBgMediaList,
       skipStoryboardScenes,
-      activeMediaFit
+      activeMediaFit,
+      captionStyle
     );
     if (isPlayingPreview) {
       rafId = window.requestAnimationFrame(frame);
     }
 
     return () => window.cancelAnimationFrame(rafId);
-  }, [script, activeTopicTag, isPlayingPreview, videoUrl, waveformPeaks, bgMediaEl, bgDim, visualPlan, visualPlanDim, activeBgMediaList, skipStoryboardScenes, activeMediaFit, previewDims]);
+  }, [script, activeTopicTag, isPlayingPreview, videoUrl, rendering, waveformPeaks, bgMediaEl, bgDim, visualPlan, visualPlanDim, activeBgMediaList, skipStoryboardScenes, activeMediaFit, previewDims, captionStyle, activeTrim.startSec, activeTrim.endSec, hasMultiVideoPlaylist, playlistTimeline.segments]);
 
   useEffect(() => {
     return () => {
@@ -955,14 +1098,333 @@ export function VideoGeneratorModal({
     }
   }
 
+  function clearVideoPlaylist(silent = true) {
+    playlistElsRef.current.forEach(({ element }) => {
+      try {
+        element.pause();
+      } catch {
+        // ignore
+      }
+    });
+    playlistElsRef.current.clear();
+    playlistUrlsRef.current.forEach((url) => {
+      URL.revokeObjectURL(url);
+    });
+    playlistUrlsRef.current.clear();
+    setVideoPlaylist([]);
+    setActivePlaylistItemId(null);
+    if (!silent) {
+      onNotify(
+        isAr ? 'تم مسح قائمة الفيديوهات.' : 'Cleared video sequence.',
+        'info'
+      );
+    }
+  }
+
+  useEffect(() => {
+    const elsMap = playlistElsRef.current;
+    const urlsSet = playlistUrlsRef.current;
+    return () => {
+      elsMap.forEach(({ element }) => {
+        try {
+          element.pause();
+        } catch {
+          // ignore
+        }
+      });
+      elsMap.clear();
+      urlsSet.forEach((url) => URL.revokeObjectURL(url));
+      urlsSet.clear();
+    };
+  }, []);
+
+  async function decodeVideoFileForPlaylist(
+    blob: Blob,
+    label: string,
+    sourceId: string,
+    origin: 'upload' | 'reference',
+    url?: string
+  ): Promise<{ item: VideoPlaylistItem; element: HTMLVideoElement; audioBuffer: AudioBuffer | null }> {
+    const objectUrl = URL.createObjectURL(blob);
+    const video = document.createElement('video');
+    video.src = objectUrl;
+    video.muted = true;
+    video.loop = false;
+    video.playsInline = true;
+    video.preload = 'metadata';
+
+    await new Promise<void>((resolve, reject) => {
+      const done = () => {
+        video.onloadedmetadata = null;
+        video.onerror = null;
+        resolve();
+      };
+      video.onloadedmetadata = done;
+      video.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error(`Could not decode video "${label}".`));
+      };
+      window.setTimeout(done, 4000);
+    });
+
+    const probe = await probeVideoAudioTrack(video, blob).catch(() => ({
+      hasAudio: false,
+      audioBuffer: null,
+    }));
+
+    const item: VideoPlaylistItem = {
+      id: `pl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      sourceId,
+      label,
+      origin,
+      url,
+      objectUrl,
+      durationSec: Number.isFinite(video.duration) && video.duration > 0.2 ? Math.min(180, Math.round(video.duration * 10) / 10) : 8,
+      width: video.videoWidth || 1280,
+      height: video.videoHeight || 720,
+      hasAudio: Boolean(probe.hasAudio),
+      blob,
+    };
+    return { item, element: video, audioBuffer: probe.audioBuffer ?? null };
+  }
+
+  function applyPlaylistTimelineDuration(nextItems: VideoPlaylistItem[]) {
+    if (nextItems.length === 0) return;
+    const { totalDurationSec } = computePlaylistTimeline(nextItems, 8);
+    const clampedTotal = Math.min(180, Math.max(1, totalDurationSec));
+    setTrimStartSec(0);
+    setTrimEndSec(clampedTotal);
+    setDurationSec(clampedTotal);
+    setScript((prev) => ({
+      ...prev,
+      durationSec: clampedTotal,
+      scenes: rescaleScenesToDuration(prev.scenes, clampedTotal),
+    }));
+    const first = nextItems[0];
+    if (first && first.width > 0 && first.height > 0) {
+      setBgVideoDims({ width: first.width, height: first.height });
+      setExportFormat('original');
+    }
+    if (nextItems.some((it) => it.hasAudio)) {
+      videoHasAudioRef.current = true;
+      setVideoHasAudio(true);
+      setBgDim(0);
+    }
+    setBgMediaKind('video');
+    setBgMediaName(
+      nextItems.length > 1
+        ? `${nextItems.length} videos (${first.label}...)`
+        : first.label
+    );
+    const firstEl = playlistElsRef.current.get(first.id)?.element;
+    if (firstEl) {
+      setBgMediaEl(firstEl);
+    }
+    setVisualPlan(null);
+    setActivePlaylistItemId(first.id);
+    previewTimeRef.current = 0;
+  }
+
+  async function handleAddRemoteVideoToPlaylist(item: CampaignReferenceMaterial) {
+    const check = canAddVideoToPlaylist(videoPlaylist, playlistSourceId);
+    if (!check.ok) {
+      setBgError(check.reason ?? 'All videos must come from the same source.');
+      return;
+    }
+    if (videoPlaylist.some((p) => p.url && p.url === item.url)) {
+      onNotify(isAr ? 'هذا الفيديو مضاف بالفعل.' : 'Video is already in your sequence.', 'info');
+      return;
+    }
+    setBgLoadingUrl(item.url);
+    setBgError(null);
+    try {
+      const resp = await fetch(buildReferenceProxyUrl(item.url));
+      if (!resp.ok) {
+        throw new Error(`Could not fetch "${item.title}" (HTTP ${resp.status}).`);
+      }
+      const blob = await resp.blob();
+      const decoded = await decodeVideoFileForPlaylist(
+        blob,
+        item.title || 'Campaign video',
+        playlistSourceId,
+        'reference',
+        item.url
+      );
+      playlistUrlsRef.current.add(decoded.item.objectUrl!);
+      playlistElsRef.current.set(decoded.item.id, {
+        element: decoded.element,
+        audioBuffer: decoded.audioBuffer,
+      });
+      setVideoPlaylist((prev) => {
+        const next = [...prev, decoded.item];
+        applyPlaylistTimelineDuration(next);
+        return next;
+      });
+      onNotify(
+        isAr
+          ? `تمت إضافة "${item.title}" إلى قائمة المقاطع.`
+          : `Added "${item.title}" to video sequence.`,
+        'success'
+      );
+    } catch (err) {
+      setBgError(
+        err instanceof Error ? err.message : 'Could not add video to sequence.'
+      );
+    } finally {
+      setBgLoadingUrl(null);
+    }
+  }
+
+  async function handleAddAllSourceVideosToPlaylist() {
+    if (sourceRefs.directVideos.length === 0) return;
+    setAddingPlaylistAll(true);
+    setBgError(null);
+    try {
+      let addedCount = 0;
+      const existingUrls = new Set(videoPlaylist.map((p) => p.url).filter(Boolean));
+      const nextAdded: VideoPlaylistItem[] = [];
+
+      for (const refItem of sourceRefs.directVideos) {
+        if (existingUrls.has(refItem.url)) continue;
+        const check = canAddVideoToPlaylist([...videoPlaylist, ...nextAdded], playlistSourceId);
+        if (!check.ok) {
+          setBgError(check.reason ?? 'All videos must come from the same source.');
+          break;
+        }
+        try {
+          const resp = await fetch(buildReferenceProxyUrl(refItem.url));
+          if (!resp.ok) continue;
+          const blob = await resp.blob();
+          const decoded = await decodeVideoFileForPlaylist(
+            blob,
+            refItem.title || 'Campaign video',
+            playlistSourceId,
+            'reference',
+            refItem.url
+          );
+          playlistUrlsRef.current.add(decoded.item.objectUrl!);
+          playlistElsRef.current.set(decoded.item.id, {
+            element: decoded.element,
+            audioBuffer: decoded.audioBuffer,
+          });
+          nextAdded.push(decoded.item);
+          addedCount += 1;
+        } catch {
+          // skip unreadable individual clip and continue
+        }
+      }
+
+      if (nextAdded.length > 0) {
+        setVideoPlaylist((prev) => {
+          const combined = [...prev, ...nextAdded];
+          applyPlaylistTimelineDuration(combined);
+          return combined;
+        });
+        onNotify(
+          isAr
+            ? `تمت إضافة ${addedCount} مقاطع فيديو من نفس المصدر.`
+            : `Added ${addedCount} video${addedCount === 1 ? '' : 's'} from this source.`,
+          'success'
+        );
+      } else {
+        setBgError(
+          isAr
+            ? 'تعذر تحميل مقاطع جديدة من هذا المصدر.'
+            : 'No additional videos could be loaded from this source.'
+        );
+      }
+    } finally {
+      setAddingPlaylistAll(false);
+    }
+  }
+
+  function handleRemovePlaylistItem(id: string) {
+    const entry = playlistElsRef.current.get(id);
+    if (entry) {
+      entry.element.pause();
+      playlistElsRef.current.delete(id);
+    }
+    setVideoPlaylist((prev) => {
+      const removed = prev.find((p) => p.id === id);
+      if (removed?.objectUrl && playlistUrlsRef.current.has(removed.objectUrl)) {
+        URL.revokeObjectURL(removed.objectUrl);
+        playlistUrlsRef.current.delete(removed.objectUrl);
+      }
+      const next = prev.filter((p) => p.id !== id);
+      if (next.length > 0) {
+        applyPlaylistTimelineDuration(next);
+      } else {
+        handleClearBgMedia();
+      }
+      return next;
+    });
+  }
+
+  function handleMovePlaylistItem(index: number, direction: -1 | 1) {
+    setVideoPlaylist((prev) => {
+      const next = reorderPlaylistItem(prev, index, direction);
+      applyPlaylistTimelineDuration(next);
+      return next;
+    });
+  }
+
   function handleBgFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const fileList = Array.from(e.target.files ?? []);
+    if (fileList.length === 0) return;
+    e.target.value = '';
     manualBgChosenRef.current = true;
+    setBgError(null);
+
+    const videoFiles = fileList.filter((f) => f.type.startsWith('video/') || /\.(mp4|webm|mov|m4v|mkv)$/i.test(f.name));
+    if (videoFiles.length > 1 || (videoFiles.length === 1 && videoPlaylist.length > 0)) {
+      const check = canAddVideoToPlaylist(videoPlaylist, playlistSourceId);
+      if (!check.ok) {
+        setBgError(check.reason ?? 'All videos must come from the same source.');
+        return;
+      }
+      void (async () => {
+        setBgLoadingUrl('local-upload');
+        try {
+          const decodedItems: VideoPlaylistItem[] = [];
+          for (const vf of videoFiles) {
+            const decoded = await decodeVideoFileForPlaylist(
+              vf,
+              vf.name,
+              playlistSourceId,
+              'upload'
+            );
+            playlistUrlsRef.current.add(decoded.item.objectUrl!);
+            playlistElsRef.current.set(decoded.item.id, {
+              element: decoded.element,
+              audioBuffer: decoded.audioBuffer,
+            });
+            decodedItems.push(decoded.item);
+          }
+          setVideoPlaylist((prev) => {
+            const next = [...prev, ...decodedItems];
+            applyPlaylistTimelineDuration(next);
+            return next;
+          });
+          onNotify(
+            isAr
+              ? `تمت إضافة ${decodedItems.length} مقاطع فيديو إلى القائمة.`
+              : `Added ${decodedItems.length} video${decodedItems.length === 1 ? '' : 's'} to sequence.`,
+            'success'
+          );
+        } catch (err) {
+          setBgError(err instanceof Error ? err.message : 'Could not decode selected videos.');
+        } finally {
+          setBgLoadingUrl(null);
+        }
+      })();
+      return;
+    }
+
+    const file = fileList[0];
+    if (!file) return;
     const token = ++bgFetchTokenRef.current;
     setBgLoadingUrl(null);
     setBgMediaUrl(null);
-    setBgError(null);
 
     if (bgObjectUrl) URL.revokeObjectURL(bgObjectUrl);
     const objectUrl = URL.createObjectURL(file);
@@ -1017,12 +1479,12 @@ export function VideoGeneratorModal({
       };
       img.src = objectUrl;
     }
-    e.target.value = '';
   }
 
   function handleClearBgMedia() {
     manualBgChosenRef.current = true;
     bgFetchTokenRef.current += 1;
+    clearVideoPlaylist(true);
     setBgLoadingUrl(null);
     setBgMediaUrl(null);
     if (bgMediaEl && typeof HTMLVideoElement !== 'undefined' && bgMediaEl instanceof HTMLVideoElement) {
@@ -1031,7 +1493,9 @@ export function VideoGeneratorModal({
     if (bgObjectUrl) URL.revokeObjectURL(bgObjectUrl);
     bgSourceBlobRef.current = null;
     setBgVideoDims(null);
-    setExportFormat('vertical_9_16');
+    setExportFormat('original');
+    setTrimStartSec(0);
+    setTrimEndSec(null);
     setBgObjectUrl(null);
     setBgMediaEl(null);
     setBgMediaName(null);
@@ -1183,6 +1647,78 @@ export function VideoGeneratorModal({
     onNotify(isAr ? 'تم تحميل ملف الصوت .wav' : 'Downloaded synced audio (.wav)', 'success');
   }
 
+  async function handleTranscribeAndSyncAudio() {
+    if (!audioBuffer) return;
+    setTranscribingAudio(true);
+    setAudioError(null);
+    try {
+      const segDuration = Math.min(Math.max(1, durationSec), 90);
+      const wavBlob = encodeTrimmedMonoWav16k(
+        audioBuffer.getChannelData(0),
+        audioBuffer.sampleRate,
+        audioStartSec,
+        segDuration
+      );
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read audio segment.'));
+        reader.readAsDataURL(wavBlob);
+      });
+
+      const res = await fetch('/api/ai/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          dataBase64: dataUrl,
+          mimeType: 'audio/wav',
+          filename: audioFileName || `clip-${topic}.wav`,
+          language: language === 'ar' ? 'ar' : language === 'en' ? 'en' : 'auto',
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        transcript?: string;
+        error?: string;
+      };
+      if (!res.ok || !payload.transcript) {
+        throw new Error(payload.error || `Transcription failed (HTTP ${res.status}).`);
+      }
+
+      const { cleanedTranscript, updatedScenes } = syncTranscriptToScenes(
+        payload.transcript,
+        script.scenes,
+        durationSec
+      );
+      setScript((prev) => ({
+        ...prev,
+        scenes: updatedScenes,
+      }));
+      setPrompt(cleanedTranscript);
+      setLastSyncedAt(
+        isAr
+          ? `تم تفريغ الصوت (${updatedScenes.length} مشاهد)`
+          : `Transcribed & synced (${updatedScenes.length} scenes)`
+      );
+      onNotify(
+        isAr
+          ? 'تم تفريغ الصوت ومزامنة الترجمات تلقائياً.'
+          : 'Transcribed real audio and synced captions to scenes.',
+        'success'
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : isAr
+            ? 'تعذر تفريغ الصوت.'
+            : 'Audio transcription failed.';
+      setAudioError(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setTranscribingAudio(false);
+    }
+  }
+
   function handleClearAudio() {
     stopPreviewAudio();
     audioSourceKindRef.current = null;
@@ -1198,6 +1734,15 @@ export function VideoGeneratorModal({
     setSelectedSourceId(nextId);
     const nextSrc = sources.find((s) => s.id === nextId) ?? null;
     if (!nextSrc) return;
+    if (videoPlaylist.length > 0 && videoPlaylist[0].sourceId !== nextId) {
+      clearVideoPlaylist(true);
+      onNotify(
+        isAr
+          ? 'تم مسح قائمة المقاطع السابقة للحفاظ على نفس المصدر.'
+          : 'Cleared previous videos so all clips stay from the same source.',
+        'info'
+      );
+    }
     // Allow the newly selected campaign's fetched media to auto-load
     manualBgChosenRef.current = false;
     setBgMediaUrl(null);
@@ -1649,6 +2194,8 @@ export function VideoGeneratorModal({
         effectiveMode === 'original' &&
         bgDim === 0 &&
         audioSourceKind !== 'uploaded' &&
+        !isVideoTrimmed &&
+        !hasMultiVideoPlaylist &&
         Boolean(origBlob);
 
       if (canPassThroughOriginal && origBlob) {
@@ -1673,6 +2220,176 @@ export function VideoGeneratorModal({
         sourceWidth: bgVideoDims?.width,
         sourceHeight: bgVideoDims?.height,
       });
+
+      // Primary path for real video(s): compose directly on the server with ffmpeg from the
+      // original source Blob(s) so exports are guaranteed 30fps CFR with ZERO browser lag or freezes.
+      const MAX_SERVER_PART_BYTES = 28 * 1024 * 1024;
+      const sourceClipsForServer = hasMultiVideoPlaylist
+        ? videoPlaylist.map((item) => ({
+            blob: item.blob ?? null,
+            durationSec: item.durationSec,
+            hasAudio: item.hasAudio,
+          }))
+        : bgMediaKind === 'video' && origBlob
+          ? [
+              {
+                blob: origBlob,
+                durationSec: sourceDurationSec,
+                hasAudio: videoHasAudioRef.current,
+              },
+            ]
+          : [];
+      const canUseServerCompose =
+        exportContainer === 'mp4' &&
+        audioSourceKind !== 'uploaded' &&
+        sourceClipsForServer.length >= 1 &&
+        sourceClipsForServer.length <= 6 &&
+        sourceClipsForServer.every(
+          (c) => Boolean(c.blob) && (c.blob?.size ?? 0) >= 1024 && (c.blob?.size ?? 0) <= MAX_SERVER_PART_BYTES
+        );
+
+      let serverComposeWarning: string | null = null;
+      if (canUseServerCompose && !controller.signal.aborted) {
+        try {
+          const slices = buildComposeClipPlan(
+            sourceClipsForServer.map((c) => ({ durationSec: c.durationSec, hasAudio: c.hasAudio })),
+            activeTrim.startSec,
+            activeTrim.endSec
+          );
+          if (slices.length > 0) {
+            setRenderProgress(0.08);
+            const overlayBlob = await renderBrandOverlayPng({
+              width,
+              height,
+              topicTag: activeTopicTag,
+              backgroundDim: bgDim,
+              skipStoryboardScenes,
+            });
+            const assSubtitles = !skipStoryboardScenes
+              ? buildAssSubtitles({
+                  scenes: script.scenes,
+                  width,
+                  height,
+                  captionStyle,
+                  hook: script.hook,
+                })
+              : null;
+
+            const startRes = await fetch('/api/video/compose-start', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                width,
+                height,
+                mediaFit: effectiveMode === 'original' ? 'contain' : 'cover',
+                totalClips: sourceClipsForServer.length,
+                slices: slices.map((s) => ({
+                  clipIndex: s.clipIndex,
+                  trimStartSec: s.trimStartSec,
+                  trimDurationSec: s.trimDurationSec,
+                })),
+                hasOverlayPng: Boolean(overlayBlob),
+                assSubtitles,
+              }),
+              signal: controller.signal,
+            });
+            if (!startRes.ok) {
+              const errData = (await startRes.json().catch(() => ({}))) as { error?: string };
+              throw new Error(errData.error || `HTTP ${startRes.status}`);
+            }
+            const { jobId } = (await startRes.json()) as { jobId: string };
+
+            const uniqueIndices = Array.from(new Set(slices.map((s) => s.clipIndex)));
+            for (let i = 0; i < uniqueIndices.length; i += 1) {
+              const idx = uniqueIndices[i];
+              const clipBlob = sourceClipsForServer[idx].blob!;
+              const clipMime = (clipBlob.type || 'video/mp4').split(';')[0].trim() || 'video/mp4';
+              const upRes = await fetch(`/api/video/compose-upload/${jobId}/${idx}`, {
+                method: 'POST',
+                headers: { 'Content-Type': clipMime },
+                body: clipBlob,
+                signal: controller.signal,
+              });
+              if (!upRes.ok) {
+                const errData = (await upRes.json().catch(() => ({}))) as { error?: string };
+                throw new Error(errData.error || `Clip upload HTTP ${upRes.status}`);
+              }
+              setRenderProgress(0.12 + 0.48 * ((i + 1) / uniqueIndices.length));
+            }
+
+            if (overlayBlob) {
+              const ovRes = await fetch(`/api/video/compose-upload/${jobId}/overlay`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'image/png' },
+                body: overlayBlob,
+                signal: controller.signal,
+              });
+              if (!ovRes.ok) {
+                const errData = (await ovRes.json().catch(() => ({}))) as { error?: string };
+                throw new Error(errData.error || `Overlay upload HTTP ${ovRes.status}`);
+              }
+            }
+
+            setRenderProgress(0.76);
+            setNormalizingReels(true);
+            const finishRes = await fetch(`/api/video/compose-finish/${jobId}`, {
+              method: 'POST',
+              signal: controller.signal,
+            });
+            if (!finishRes.ok) {
+              const errData = (await finishRes.json().catch(() => ({}))) as { error?: string };
+              throw new Error(errData.error || `Compose HTTP ${finishRes.status}`);
+            }
+
+            const composedBlob = await finishRes.blob();
+            if (composedBlob.size <= 1024) {
+              throw new Error('Composed MP4 was empty.');
+            }
+            const hdrDur = Number(finishRes.headers.get('X-Video-Duration-Sec') || NaN);
+            const verifiedDur = Number.isFinite(hdrDur) && hdrDur > 0 ? hdrDur : null;
+            const nextUrl = URL.createObjectURL(composedBlob);
+            setRenderedBlob(composedBlob);
+            setRenderedExt('.mp4');
+            setRenderedDurationSec(verifiedDur);
+            setVideoUrl(nextUrl);
+            setRenderProgress(1);
+            const durNote = verifiedDur ? ` · ${verifiedDur.toFixed(1)}s` : '';
+            onNotify(
+              isAr
+                ? `تم تصدير فيديو MP4 سلس (30fps · ${width}×${height}${durNote}) بدون تقطيع!`
+                : `Exported smooth 30fps MP4 (${width}×${height}${durNote}) directly from source!`,
+              'success'
+            );
+            return;
+          }
+        } catch (composeErr) {
+          setNormalizingReels(false);
+          if (controller.signal.aborted) {
+            throw composeErr;
+          }
+          serverComposeWarning =
+            composeErr instanceof Error
+              ? `Direct ffmpeg export skipped (${composeErr.message}); used browser export.`
+              : 'Direct ffmpeg export unavailable; used browser export.';
+        }
+      }
+
+      const renderPlaylistEntries = hasMultiVideoPlaylist
+        ? playlistTimeline.segments
+            .map((seg) => {
+              const entry = playlistElsRef.current.get(seg.item.id);
+              if (!entry) return null;
+              return {
+                element: entry.element,
+                startSec: seg.startSec,
+                endSec: seg.endSec,
+                durationSec: seg.durationSec,
+                audioBuffer: entry.audioBuffer,
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        : undefined;
+      let resolvedExt: '.mp4' | '.webm' = exportContainer === 'mp4' && mp4Supported ? '.mp4' : '.webm';
       const blob = await renderReelToWebm(script, {
         width,
         height,
@@ -1680,29 +2397,102 @@ export function VideoGeneratorModal({
         topicTag: activeTopicTag,
         signal: controller.signal,
         onProgress: setRenderProgress,
-        audioBuffer,
+        audioBuffer: hasMultiVideoPlaylist && audioSourceKind !== 'uploaded' ? null : audioBuffer,
         audioStartSec,
         audioVolume,
         waveformPeaks,
         backgroundMedia: bgMediaEl,
-        backgroundMediaList: activeBgMediaList,
+        backgroundMediaList: hasMultiVideoPlaylist ? undefined : activeBgMediaList,
+        videoPlaylist: renderPlaylistEntries,
         backgroundDim: bgDim,
         backgroundPlan: visualPlan,
         backgroundPlanDim: visualPlanDim,
         skipStoryboardScenes,
         mediaFit: effectiveMode === 'original' ? 'contain' : 'cover',
+        captionStyle,
+        preferMp4: exportContainer === 'mp4',
+        trimStartSec: activeTrim.startSec,
+        trimEndSec: activeTrim.endSec,
+        onFormatResolved: (info) => {
+          resolvedExt = info.extension;
+        },
       });
 
-      const nextUrl = URL.createObjectURL(blob);
-      setRenderedBlob(blob);
-      setRenderedExt('.webm');
+      let finalBlob: Blob = blob;
+      let finalExt: '.mp4' | '.webm' = resolvedExt;
+      let verifiedDurationSec: number | null = null;
+      let normalizeWarning: string | null = null;
+
+      // Re-mux/encode MediaRecorder output into a non-fragmented fast-start H.264/AAC MP4
+      // so Instagram Reels reads the full duration and plays at steady 30fps CFR.
+      if (exportContainer === 'mp4' && finalBlob.size <= 45 * 1024 * 1024 && !controller.signal.aborted) {
+        setNormalizingReels(true);
+        try {
+          const baseContentType = (
+            finalBlob.type || (resolvedExt === '.mp4' ? 'video/mp4' : 'video/webm')
+          )
+            .split(';')[0]
+            .trim() || 'video/mp4';
+          const normRes = await fetch('/api/video/normalize-reels', {
+            method: 'POST',
+            headers: {
+              'Content-Type': baseContentType,
+            },
+            body: finalBlob,
+            signal: controller.signal,
+          });
+          if (normRes.ok) {
+            const normBlob = await normRes.blob();
+            if (normBlob.size > 1024) {
+              finalBlob = normBlob;
+              finalExt = '.mp4';
+              const hdrDur = Number(normRes.headers.get('X-Video-Duration-Sec') || NaN);
+              if (Number.isFinite(hdrDur) && hdrDur > 0) {
+                verifiedDurationSec = hdrDur;
+              }
+            } else {
+              normalizeWarning = isAr
+                ? 'تم حفظ الملف الخام لأن مخرجات تحسين MP4 كانت فارغة.'
+                : 'Saved browser export because Reels MP4 optimization returned an empty file.';
+            }
+          } else {
+            const errPayload = (await normRes.json().catch(() => ({}))) as { error?: string };
+            normalizeWarning =
+              errPayload.error ||
+              (isAr
+                ? `تعذر تحسين MP4 تلقائياً (HTTP ${normRes.status}).`
+                : `Reels MP4 optimization skipped (HTTP ${normRes.status}).`);
+          }
+        } catch (normErr) {
+          if (!controller.signal.aborted) {
+            normalizeWarning =
+              normErr instanceof Error && normErr.message
+                ? `Reels MP4 optimization skipped: ${normErr.message}`
+                : isAr
+                  ? 'تعذر الاتصال بخادم تحسين MP4.'
+                  : 'Reels MP4 optimization unavailable; kept browser export.';
+          }
+        } finally {
+          setNormalizingReels(false);
+        }
+      }
+
+      const nextUrl = URL.createObjectURL(finalBlob);
+      setRenderedBlob(finalBlob);
+      setRenderedExt(finalExt);
+      setRenderedDurationSec(verifiedDurationSec);
       setVideoUrl(nextUrl);
+      const formatLabel = finalExt === '.mp4' ? 'MP4' : 'WebM';
+      const durNote = verifiedDurationSec ? ` · ${verifiedDurationSec.toFixed(1)}s` : '';
       onNotify(
         isAr
-          ? `تم تصدير الفيديو (${width}×${height})${audioBuffer ? ' مع الصوت' : ''}!`
-          : `Rendered ${width}×${height} ${effectiveMode === 'original' ? 'original-aspect ' : 'vertical '}WebM${audioBuffer ? ' with synced audio' : ''}!`,
+          ? `تم تصدير الفيديو (${width}×${height} ${formatLabel}${durNote})${audioBuffer ? ' مع الصوت' : ''}!`
+          : `Rendered ${width}×${height} ${effectiveMode === 'original' ? 'original-aspect ' : 'vertical '}${formatLabel}${durNote}${audioBuffer ? ' with synced audio' : ''}!`,
         'success'
       );
+      if (normalizeWarning || serverComposeWarning) {
+        onNotify(normalizeWarning ?? serverComposeWarning!, 'info');
+      }
     } catch (err) {
       setRenderError(
         err instanceof Error
@@ -1712,6 +2502,7 @@ export function VideoGeneratorModal({
             : 'Unable to render video in this browser.'
       );
     } finally {
+      setNormalizingReels(false);
       setRendering(false);
     }
   }
@@ -1771,7 +2562,7 @@ export function VideoGeneratorModal({
       const zipName = await exportClipPostPackZip(packClip, renderedBlob);
       onNotify(
         renderedBlob
-          ? `Downloaded ${zipName} (includes 9:16 .webm video + captions + checklist).`
+          ? `Downloaded ${zipName} (includes ${renderedExt} video + captions + checklist).`
           : `Downloaded ${zipName} (captions, job.json, checklist).`,
         'success'
       );
@@ -2490,6 +3281,7 @@ export function VideoGeneratorModal({
                   <input
                     ref={bgFileRef}
                     type="file"
+                    multiple
                     accept="image/*,video/*,.jpg,.jpeg,.png,.webp,.mp4,.webm,.mov"
                     onChange={handleBgFileChange}
                     className="hidden"
@@ -2500,15 +3292,19 @@ export function VideoGeneratorModal({
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-xs font-semibold text-neutral-800 dark:text-neutral-100 hover:bg-neutral-50 dark:hover:bg-neutral-800 cursor-pointer"
                   >
                     <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                    {bgMediaEl
+                    {videoPlaylist.length > 0
                       ? isAr
-                        ? 'تغيير'
-                        : 'Replace'
-                      : isAr
-                        ? 'رفع خلفية'
-                        : 'Upload media'}
+                        ? 'إضافة مقاطع'
+                        : 'Add videos'
+                      : bgMediaEl
+                        ? isAr
+                          ? 'تغيير / إضافة'
+                          : 'Replace / Add'
+                        : isAr
+                          ? 'رفع وسائط'
+                          : 'Upload media'}
                   </button>
-                  {bgMediaEl && (
+                  {(bgMediaEl || videoPlaylist.length > 0) && (
                     <button
                       type="button"
                       onClick={handleClearBgMedia}
@@ -2553,49 +3349,90 @@ export function VideoGeneratorModal({
                   </div>
 
                   {(sourceRefs.directVideos.length > 0 || sourceRefs.directImages.length > 0) && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {sourceRefs.directVideos.slice(0, 4).map((item) => {
-                        const active = bgMediaUrl === item.url;
-                        const isReq = Boolean(item.isSourceFootage || isSourceFootageRequired(item.title, item.url));
-                        const canDl = isDownloadableReferenceUrl(item.url);
-                        return (
-                          <div key={item.url} className="inline-flex items-center gap-0.5">
-                            <button
-                              type="button"
-                              onClick={() => void loadRemoteBackgroundRef(item, { manual: true })}
-                              disabled={bgLoadingUrl === item.url}
-                              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium max-w-[190px] cursor-pointer transition-colors ${
-                                active
-                                  ? 'border-[#E8590C] bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C]'
-                                  : isReq
-                                    ? 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200 hover:border-amber-500'
-                                    : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-300 hover:border-neutral-400'
-                              }`}
-                            >
-                              <Video className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                              <span dir="auto" className="bidi-text truncate">
-                                {item.title}
-                              </span>
-                            </button>
-                            {canDl && (
+                    <div className="space-y-1.5">
+                      {sourceRefs.directVideos.length >= 2 && (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                            {isAr
+                              ? `${sourceRefs.directVideos.length} فيديوهات متوفرة من نفس المصدر`
+                              : `${sourceRefs.directVideos.length} videos available from this source`}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={addingPlaylistAll}
+                            onClick={() => void handleAddAllSourceVideosToPlaylist()}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#E8590C]/40 bg-[#E8590C]/10 text-[10px] font-semibold text-[#C2410C] dark:text-[#FB923C] hover:bg-[#E8590C]/20 disabled:opacity-50 cursor-pointer"
+                          >
+                            {addingPlaylistAll && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                            {isAr ? 'إضافة الكل للقائمة' : 'Add all to sequence'}
+                          </button>
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-1.5">
+                        {sourceRefs.directVideos.map((item) => {
+                          const inPlaylist = videoPlaylist.some((p) => p.url === item.url);
+                          const active = bgMediaUrl === item.url || inPlaylist;
+                          const isReq = Boolean(item.isSourceFootage || isSourceFootageRequired(item.title, item.url));
+                          const canDl = isDownloadableReferenceUrl(item.url);
+                          return (
+                            <div key={item.url} className="inline-flex items-center gap-0.5">
                               <button
                                 type="button"
-                                onClick={() => void handleDownloadRefAsset(item)}
-                                disabled={downloadingRefUrl === item.url}
-                                title={isAr ? 'تحميل ملف الفيديو للتحرير' : 'Download video for editing'}
-                                aria-label={`Download ${item.title}`}
-                                className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-[#C2410C] dark:text-[#FB923C] hover:bg-[#E8590C]/10 disabled:opacity-50 cursor-pointer"
+                                onClick={() => void loadRemoteBackgroundRef(item, { manual: true })}
+                                disabled={bgLoadingUrl === item.url}
+                                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium max-w-[190px] cursor-pointer transition-colors ${
+                                  active
+                                    ? 'border-[#E8590C] bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C]'
+                                    : isReq
+                                      ? 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200 hover:border-amber-500'
+                                      : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-300 hover:border-neutral-400'
+                                }`}
                               >
-                                {downloadingRefUrl === item.url ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <Download className="w-3 h-3" />
-                                )}
+                                <Video className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                <span dir="auto" className="bidi-text truncate">
+                                  {item.title}
+                                </span>
                               </button>
-                            )}
-                          </div>
-                        );
-                      })}
+                              <button
+                                type="button"
+                                onClick={() => void handleAddRemoteVideoToPlaylist(item)}
+                                disabled={bgLoadingUrl === item.url || inPlaylist}
+                                title={
+                                  inPlaylist
+                                    ? isAr
+                                      ? 'مضاف للقائمة'
+                                      : 'Already in sequence'
+                                    : isAr
+                                      ? 'إضافة لقائمة المقاطع'
+                                      : 'Add to multi-video sequence'
+                                }
+                                className={`px-1.5 py-1 rounded-lg border text-[10px] font-bold cursor-pointer disabled:opacity-45 ${
+                                  inPlaylist
+                                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                                    : 'border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-200 hover:border-[#E8590C]'
+                                }`}
+                              >
+                                {inPlaylist ? '✓' : '+'}
+                              </button>
+                              {canDl && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDownloadRefAsset(item)}
+                                  disabled={downloadingRefUrl === item.url}
+                                  title={isAr ? 'تحميل ملف الفيديو للتحرير' : 'Download video for editing'}
+                                  aria-label={`Download ${item.title}`}
+                                  className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-[#C2410C] dark:text-[#FB923C] hover:bg-[#E8590C]/10 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {downloadingRefUrl === item.url ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Download className="w-3 h-3" />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
                       {sourceRefs.directImages.slice(0, 6).map((item) => {
                         const active = bgMediaUrl === item.url;
                         return (
@@ -2625,6 +3462,7 @@ export function VideoGeneratorModal({
                           </button>
                         );
                       })}
+                      </div>
                     </div>
                   )}
 
@@ -2705,6 +3543,21 @@ export function VideoGeneratorModal({
                   )}
                 </div>
               )}
+
+              <VideoPlaylistStrip
+                segments={playlistTimeline.segments}
+                totalDurationSec={playlistTimeline.totalDurationSec}
+                lockedSourceLabel={lockedPlaylistSourceLabel}
+                activeItemId={activePlaylistItemId}
+                isAr={isAr}
+                onSelect={(seg: PlaylistSegment) => {
+                  previewTimeRef.current = Math.max(0, seg.startSec - activeTrim.startSec);
+                  setActivePlaylistItemId(seg.item.id);
+                }}
+                onMove={handleMovePlaylistItem}
+                onRemove={handleRemovePlaylistItem}
+                onClearAll={() => clearVideoPlaylist(false)}
+              />
 
               {bgMediaEl && bgObjectUrl && (
                 <div className="flex flex-wrap items-center gap-3 pt-1.5 border-t border-neutral-200/70 dark:border-neutral-800">
@@ -2957,6 +3810,19 @@ export function VideoGeneratorModal({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      disabled={transcribingAudio}
+                      onClick={handleTranscribeAndSyncAudio}
+                      className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400 hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      {transcribingAudio ? (
+                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <AudioLines className="w-3 h-3" aria-hidden="true" />
+                      )}
+                      {isAr ? 'تفريغ ومزامنة الترجمات' : 'Transcribe & sync'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => applyWaveformSyncToScript(waveformPeaks, durationSec, true)}
                       className="inline-flex items-center gap-1 font-semibold text-[#C2410C] dark:text-[#FB923C] hover:underline cursor-pointer"
                     >
@@ -3167,6 +4033,56 @@ export function VideoGeneratorModal({
               )}
             </div>
 
+            <VideoStudioEditorStrip
+              scenes={script.scenes}
+              sourceDurationSec={sourceDurationSec}
+              trimStartSec={activeTrim.startSec}
+              trimEndSec={activeTrim.endSec}
+              captionStyle={captionStyle}
+              exportContainer={exportContainer}
+              mp4Supported={mp4Supported}
+              skipStoryboardScenes={skipStoryboardScenes}
+              isAr={isAr}
+              onChangeTrim={(nextStart, nextEnd) => {
+                const clamped = clampTrimWindow(nextStart, nextEnd, sourceDurationSec, 1);
+                setTrimStartSec(clamped.startSec);
+                setTrimEndSec(clamped.endSec);
+                setDurationSec(clamped.durationSec);
+                setScript((prev) => ({
+                  ...prev,
+                  durationSec: clamped.durationSec,
+                  scenes: rescaleScenesToDuration(prev.scenes, clamped.durationSec),
+                }));
+              }}
+              onResetTrim={() => {
+                setTrimStartSec(0);
+                setTrimEndSec(sourceDurationSec);
+                setDurationSec(sourceDurationSec);
+                setScript((prev) => ({
+                  ...prev,
+                  durationSec: sourceDurationSec,
+                  scenes: rescaleScenesToDuration(prev.scenes, sourceDurationSec),
+                }));
+              }}
+              onUpdateSceneBoundary={(boundaryIdx, nextSec) => {
+                setScript((prev) => ({
+                  ...prev,
+                  scenes: updateSceneBoundary(prev.scenes, boundaryIdx, nextSec, 1),
+                }));
+              }}
+              onChangeCaptionStyle={(patch) =>
+                setCaptionStyle((prev) => ({ ...prev, ...patch }))
+              }
+              onEnableCaptionsOnVideo={() => {
+                setForceStoryboardOnVideoAudio(true);
+                setBgDim((prev) => (prev < 0.2 ? 0.3 : prev));
+              }}
+              onChangeExportContainer={setExportContainer}
+              onSeekPreview={(sec) => {
+                previewTimeRef.current = sec;
+              }}
+            />
+
             {skipStoryboardScenes ? (
               <div className="rounded-lg px-3 py-2 text-xs flex items-center gap-2 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300">
                 <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -3276,8 +4192,8 @@ export function VideoGeneratorModal({
             <div className="text-[11px] text-neutral-500 dark:text-neutral-400 text-center">
               {videoUrl
                 ? isAr
-                  ? 'الفيديو جاهز — عاينه أعلاه أو اضغط تحميل.'
-                  : 'Rendered video ready — preview above or click Download.'
+                  ? `الفيديو جاهز${renderedDurationSec ? ` (${renderedDurationSec.toFixed(1)}ث)` : ''} — متوافق مع إنستغرام ريلز.`
+                  : `Rendered video ready${renderedDurationSec ? ` (${renderedDurationSec.toFixed(1)}s)` : ''} — Instagram Reels ready.`
                 : useOriginalFormat && bgVideoDims
                   ? isAr
                     ? `معاينة بالصيغة الأصلية (${bgVideoDims.width}×${bgVideoDims.height})`
@@ -3329,21 +4245,21 @@ export function VideoGeneratorModal({
                     className="flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                   >
                     <Film className="w-3.5 h-3.5" aria-hidden="true" />
-                    {useOriginalFormat && skipStoryboardScenes && bgDim === 0 && audioSourceKind !== 'uploaded'
+                    {useOriginalFormat && skipStoryboardScenes && bgDim === 0 && audioSourceKind !== 'uploaded' && !isVideoTrimmed && !hasMultiVideoPlaylist
                       ? isAr
                         ? 'تجهيز الصيغة الأصلية'
                         : 'Keep Original Format'
                       : useOriginalFormat
                         ? isAr
-                          ? 'تصدير بالصيغة الأصلية (.webm)'
-                          : 'Render Original (.webm)'
+                          ? `تصدير بالصيغة الأصلية (${exportContainer === 'mp4' && mp4Supported ? '.mp4' : '.webm'})`
+                          : `Render Original (${exportContainer === 'mp4' && mp4Supported ? '.mp4' : '.webm'})`
                         : audioBuffer
                           ? isAr
-                            ? 'تصدير مع الصوت (.webm)'
-                            : 'Render w/ Audio (.webm)'
+                            ? `تصدير مع الصوت (${exportContainer === 'mp4' && mp4Supported ? '.mp4' : '.webm'})`
+                            : `Render w/ Audio (${exportContainer === 'mp4' && mp4Supported ? '.mp4' : '.webm'})`
                           : isAr
-                            ? 'تصدير 9:16 (.webm)'
-                            : 'Render 9:16 Video (.webm)'}
+                            ? `تصدير 9:16 (${exportContainer === 'mp4' && mp4Supported ? '.mp4' : '.webm'})`
+                            : `Render 9:16 (${exportContainer === 'mp4' && mp4Supported ? '.mp4' : '.webm'})`}
                   </button>
                 )}
               </div>
@@ -3388,9 +4304,13 @@ export function VideoGeneratorModal({
                     />
                   </div>
                   <p className="text-[11px] text-neutral-500 text-center">
-                    {isAr
-                      ? `جاري تسجيل الإطارات (${Math.round(renderProgress * 100)}%) — أبقِ الصفحة مفتوحة.`
-                      : `Recording frames (${Math.round(renderProgress * 100)}%) — keep tab active.`}
+                    {normalizingReels
+                      ? isAr
+                        ? 'جاري تجهيز ملف MP4 لإنستغرام ريلز (المدة الكاملة)...'
+                        : 'Optimizing MP4 for Instagram Reels (full duration)...'
+                      : isAr
+                        ? `جاري تسجيل الإطارات (${Math.round(renderProgress * 100)}%) — أبقِ الصفحة مفتوحة.`
+                        : `Recording frames (${Math.round(renderProgress * 100)}%) — keep tab active.`}
                   </p>
                 </div>
               )}

@@ -14,6 +14,32 @@ import {
   type DocAnalysisResult,
   type SearchCitation,
 } from '../src/utils/aiHelpers.ts';
+import {
+  ALLOWED_TRANSCRIBE_AUDIO_MIMES,
+  MAX_TRANSCRIBE_AUDIO_BYTES,
+  resolveTranscribeAudioMimeType,
+} from '../src/utils/publishHelpers.ts';
+import { validatePublicCampaignUrl } from '../src/utils/campaign.ts';
+
+// Audio transcription requires v1beta (SDK 3.0+ defaults to v1).
+const audioAi = process.env.GEMINI_API_KEY?.trim()
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY.trim(),
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+
+function getAudioAiClient(): GoogleGenAI | null {
+  if (audioAi) return audioAi;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
 
 function getStandardAiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -64,7 +90,7 @@ export function registerAiFeatureRoutes(app: Express): void {
   /**
    * 1. Sort, score & decide (gemini-decision-2 via Decisions API on v1beta)
    */
-  app.post('/api/ai/decide', largeJson, async (req, res) => {
+  app.post('/api/ai/decide', async (req, res) => {
     const decisionsAi = getDecisionsAiClient();
     if (!decisionsAi) {
       res.status(503).json({
@@ -477,6 +503,242 @@ export function registerAiFeatureRoutes(app: Express): void {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google Search check failed.';
+      res.status(mapAiHttpStatus(err)).json({ error: msg });
+    }
+  });
+
+  /**
+   * 5. Real audio transcription (gemini-3.5-transcribe via audioAi on v1beta)
+   */
+  app.post('/api/ai/transcribe', largeJson, async (req, res) => {
+    const client = getAudioAiClient();
+    if (!client) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      dataBase64?: string;
+      mimeType?: string;
+      filename?: string;
+      language?: 'en' | 'ar' | 'auto';
+    };
+
+    const filename = String(body.filename ?? 'audio.wav').trim().slice(0, 180);
+    const mimeType = resolveTranscribeAudioMimeType(filename, String(body.mimeType ?? ''));
+    if (!mimeType || !ALLOWED_TRANSCRIBE_AUDIO_MIMES.has(mimeType)) {
+      res.status(400).json({
+        error: 'Unsupported audio format. Use MP3, WAV, M4A, OGG, WebM, AAC, or FLAC.',
+      });
+      return;
+    }
+
+    const cleanBase64 = stripDataUrlPrefix(String(body.dataBase64 ?? ''));
+    if (!cleanBase64) {
+      res.status(400).json({ error: 'Audio content is empty.' });
+      return;
+    }
+
+    const approxBytes = Math.floor((cleanBase64.length * 3) / 4);
+    if (approxBytes > MAX_TRANSCRIBE_AUDIO_BYTES) {
+      res.status(413).json({
+        error: 'Audio exceeds the 12 MB transcription limit. Trim a shorter segment.',
+      });
+      return;
+    }
+
+    const langHint =
+      body.language === 'ar'
+        ? 'Transcribe this audio accurately in Arabic (preserve natural Moroccan Darija or MSA words as spoken). Output only the transcript text with punctuation.'
+        : body.language === 'en'
+          ? 'Transcribe this audio accurately in English. Output only the transcript text with punctuation.'
+          : 'Transcribe this audio accurately in the spoken language. Output only the transcript text with punctuation.';
+
+    try {
+      const interaction = await client.interactions.create({
+        model: 'gemini-3.5-transcribe',
+        input: [
+          {
+            type: 'audio',
+            data: cleanBase64,
+            mime_type: mimeType,
+          },
+          {
+            type: 'text',
+            text: langHint,
+          },
+        ],
+        store: false,
+      });
+
+      const transcript = (interaction.output_text ?? '').trim();
+      if (!transcript) {
+        res.status(422).json({
+          error: 'No speech was detected in this audio segment.',
+        });
+        return;
+      }
+
+      res.json({ transcript, model: 'gemini-3.5-transcribe' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Audio transcription failed.';
+      res.status(mapAiHttpStatus(err)).json({ error: msg });
+    }
+  });
+
+  /**
+   * 6. Auto-transcribe a validated public audio/video URL (gemini-3.5-transcribe on v1beta)
+   */
+  app.post('/api/ai/transcribe-url', async (req, res) => {
+    const client = getAudioAiClient();
+    if (!client) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      url?: string;
+      language?: 'en' | 'ar' | 'auto';
+    };
+
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    let currentUrl = rawUrl;
+    let downloaded: { buffer: Buffer; mimeType: string } | null = null;
+
+    for (let hop = 0; hop <= 3; hop++) {
+      const check = validatePublicCampaignUrl(currentUrl);
+      if (!check.ok || !check.normalized || !check.normalized.startsWith('https://')) {
+        res.status(400).json({ error: 'Provide a public https:// audio or video URL.' });
+        return;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20_000);
+      try {
+        const mediaRes = await fetch(check.normalized, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        if (mediaRes.status >= 300 && mediaRes.status < 400) {
+          const loc = mediaRes.headers.get('location');
+          if (!loc) {
+            res.status(502).json({ error: 'Media host returned an invalid redirect.' });
+            return;
+          }
+          currentUrl = new URL(loc, check.normalized).toString();
+          continue;
+        }
+        if (!mediaRes.ok) {
+          res.status(502).json({ error: `Could not fetch source media (HTTP ${mediaRes.status}).` });
+          return;
+        }
+
+        const ctype = (mediaRes.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+        const isAudioOrVideo = ctype.startsWith('audio/') || ctype.startsWith('video/');
+        const inferred =
+          resolveTranscribeAudioMimeType(currentUrl, ctype) ||
+          (ctype === 'video/webm' ? 'audio/webm' : ctype === 'video/mp4' ? 'audio/mp4' : null);
+        if (!isAudioOrVideo || !inferred) {
+          res.status(415).json({
+            error: `Source URL returned unsupported media type (${ctype || 'unknown'}).`,
+          });
+          return;
+        }
+
+        const declaredLen = Number(mediaRes.headers.get('content-length') || 0);
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_TRANSCRIBE_AUDIO_BYTES) {
+          res.status(413).json({
+            error: 'Source media exceeds the 12 MB auto-transcription limit.',
+          });
+          return;
+        }
+
+        const reader = mediaRes.body?.getReader();
+        const chunks: Buffer[] = [];
+        let total = 0;
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              total += value.byteLength;
+              if (total > MAX_TRANSCRIBE_AUDIO_BYTES) {
+                await reader.cancel().catch(() => {});
+                res.status(413).json({
+                  error: 'Source media exceeds the 12 MB auto-transcription limit.',
+                });
+                return;
+              }
+              chunks.push(Buffer.from(value));
+            }
+          }
+        } else {
+          const buf = Buffer.from(await mediaRes.arrayBuffer());
+          total = buf.byteLength;
+          if (total > MAX_TRANSCRIBE_AUDIO_BYTES) {
+            res.status(413).json({
+              error: 'Source media exceeds the 12 MB auto-transcription limit.',
+            });
+            return;
+          }
+          chunks.push(buf);
+        }
+
+        if (total === 0) {
+          res.status(422).json({ error: 'Fetched media file is empty.' });
+          return;
+        }
+        downloaded = { buffer: Buffer.concat(chunks), mimeType: inferred };
+        break;
+      } catch (err) {
+        res.status(502).json({
+          error: err instanceof Error ? err.message : 'Failed to fetch source media.',
+        });
+        return;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!downloaded) {
+      res.status(502).json({ error: 'Too many redirects while fetching source media.' });
+      return;
+    }
+
+    const langHint =
+      body.language === 'ar'
+        ? 'Transcribe this audio accurately in Arabic (preserve natural Moroccan Darija or MSA words as spoken). Output only the transcript text with punctuation.'
+        : body.language === 'en'
+          ? 'Transcribe this audio accurately in English. Output only the transcript text with punctuation.'
+          : 'Transcribe this audio accurately in the spoken language. Output only the transcript text with punctuation.';
+
+    try {
+      const interaction = await client.interactions.create({
+        model: 'gemini-3.5-transcribe',
+        input: [
+          {
+            type: 'audio',
+            data: downloaded.buffer.toString('base64'),
+            mime_type: downloaded.mimeType,
+          },
+          { type: 'text', text: langHint },
+        ],
+        store: false,
+      });
+
+      const transcript = (interaction.output_text ?? '').trim();
+      if (!transcript) {
+        res.status(422).json({ error: 'No speech detected in source media.' });
+        return;
+      }
+      res.json({ transcript, model: 'gemini-3.5-transcribe' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'URL transcription failed.';
       res.status(mapAiHttpStatus(err)).json({ error: msg });
     }
   });
