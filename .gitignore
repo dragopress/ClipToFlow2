@@ -7,3 +7,7 @@ coverage/
 .env*
 !.env.example
 .oauth.local.json
+local.properties
+*.jks
+*.keystore
+play-service-account.json

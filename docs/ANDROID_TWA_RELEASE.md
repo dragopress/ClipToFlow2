@@ -34,25 +34,62 @@ The committed Gradle project uses:
 
 Run `bash scripts/verify-android-sdk.sh` after changing generated Gradle files. Do not run `bubblewrap update` without reviewing its changes, because Bubblewrap may regenerate and overwrite them.
 
-The Android workflow skips native packaging while the generated project is absent; when present, packaging also requires the repository signing secrets below.
+Pull request and main-branch CI builds an unsigned debug APK. Pushing a `v*` tag builds signed APK/AAB files, attaches both to a GitHub Release, and uploads the AAB to Google Play's internal testing track when Play credentials are configured.
 
-## Build locally
+## Local release signing
 
-```bash
-bubblewrap build --manifest=.
+Keep the upload keystore outside Git. Add these entries to the ignored root `local.properties` file (alongside any `sdk.dir` entry Android Studio creates):
+
+```properties
+ANDROID_KEYSTORE_PATH=app/release.jks
+ANDROID_KEYSTORE_PASSWORD=your-keystore-password
+ANDROID_KEY_ALIAS=your-key-alias
+ANDROID_KEY_PASSWORD=your-key-password
 ```
 
-Bubblewrap emits `app-release-signed.apk` and `app-release-bundle.aab` when signing is configured. Keep `android.keystore` out of Git.
+Then build locally:
+
+```bash
+./gradlew --offline assembleRelease bundleRelease
+```
+
+The first build needs network access to download Gradle and Android dependencies; `--offline` works after those dependencies are cached. Gradle also accepts signing values from environment variables, which take precedence over `local.properties`. Debug builds do not need signing credentials. `local.properties`, `*.jks`, and `*.keystore` are ignored by Git.
 
 ## GitHub Actions secrets
 
-Configure repository secrets:
+Configure these repository secrets using the same upload keystore and alias as local signing:
 - `ANDROID_KEYSTORE_BASE64`: base64-encoded upload keystore
 - `ANDROID_KEYSTORE_PASSWORD`
 - `ANDROID_KEY_ALIAS`
 - `ANDROID_KEY_PASSWORD`
 
-The workflow decodes the keystore into the runner workspace and supplies Bubblewrap's documented password environment variables. Never store these values in source files or client-side app settings.
+For example, from Termux or another terminal with `gh` authenticated:
+
+```bash
+base64 release.jks | tr -d '\n' | gh secret set ANDROID_KEYSTORE_BASE64
+gh secret set ANDROID_KEYSTORE_PASSWORD
+gh secret set ANDROID_KEY_ALIAS
+gh secret set ANDROID_KEY_PASSWORD
+```
+
+`gh secret set` reads the other values from the terminal without putting them in shell history. The tag workflow decodes the keystore into `app/release.jks` only for the build and removes it afterward.
+
+To enable Play uploads, create a Google Play service account, enable the Google Play Developer API, grant that account release permissions for this app in Play Console, then add its JSON key as the `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` repository secret:
+
+```bash
+gh secret set GOOGLE_PLAY_SERVICE_ACCOUNT_JSON < play-service-account.json
+```
+
+The workflow uploads tagged AABs to the **internal** track. If the Play secret is absent, it still publishes the signed APK/AAB GitHub Release and reports that the Play upload was skipped. Never commit the service-account JSON, keystore, or passwords.
+
+Push a version tag to build and publish a release:
+
+```bash
+git tag -a v1.0.0 -m "ClipFlow 1.0.0"
+git push origin v1.0.0
+```
+
+The tag (without its leading `v`) becomes the Android `versionName`; the release run number and attempt determine `versionCode`, so later uploads and reruns get a new Play Store version code.
 
 ## Digital Asset Links
 
