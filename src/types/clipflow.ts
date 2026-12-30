@@ -95,6 +95,44 @@ export interface PlatformPublishRecord {
   updatedAt: string;
 }
 
+export type PlatformCategory =
+  | 'youtube_shorts'
+  | 'instagram_reels'
+  | 'tiktok'
+  | 'linkedin'
+  | 'x_video';
+
+export type ComplianceBadgeId =
+  | 'brand_safe'
+  | 'neutral_balanced'
+  | 'disclosure_required'
+  | 'age_appropriate'
+  | 'copyright_check'
+  | 'sensitive_topic'
+  | 'needs_review';
+
+export interface ClipPlatformCategoryTag {
+  platform: PlatformCategory;
+  category: string;
+  fitScore: number; // 0..100
+}
+
+export interface ClipComplianceBadge {
+  id: ComplianceBadgeId;
+  label: string;
+  tone: 'emerald' | 'amber' | 'red';
+  reason: string;
+}
+
+export interface ClipAutoTagResult {
+  campaignTags: string[];
+  platformCategories: ClipPlatformCategoryTag[];
+  complianceBadges: ClipComplianceBadge[];
+  summary: string;
+  analyzedAt: string;
+  model: string;
+}
+
 export interface ClipItem {
   id: string;
   sourceId: string;
@@ -127,6 +165,7 @@ export interface ClipItem {
   customTopicLabel?: string;
   customTopicTag?: string;
   publishStatus?: Partial<Record<PublishPlatform, PlatformPublishRecord>>;
+  autoTags?: ClipAutoTagResult;
 }
 
 export interface MomentCandidate {

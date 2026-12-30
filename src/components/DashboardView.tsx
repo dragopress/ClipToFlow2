@@ -23,6 +23,7 @@ import {
   Share2,
   Sparkles,
   Sun,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,6 +31,7 @@ import { TOPIC_META } from '../data/defaults';
 import type {
   AppScreen,
   CampaignPublishPayload,
+  ClipAutoTagResult,
   ClipItem,
   ClipStatus,
   CustomTopic,
@@ -70,6 +72,7 @@ import {
 import type { AiDecisionVerdict } from '../utils/aiHelpers';
 import { computeDeadlineAlerts } from '../utils/publishHelpers';
 import { AiDecisionBadge } from './AiDecisionBadge';
+import { ClipAutoTagBadges } from './ClipAutoTagBadges';
 import { BatchPublishModal } from './BatchPublishModal';
 import { PublishClipModal } from './PublishClipModal';
 import { QuickShareModal } from './QuickShareModal';
@@ -114,6 +117,7 @@ interface DashboardViewProps {
     clipId: string,
     patch: Partial<Record<PublishPlatform, PlatformPublishRecord>>
   ) => void;
+  onUpdateClipAutoTags?: (clipId: string, autoTags: ClipAutoTagResult) => void;
   onDeleteClip: (clipId: string) => void;
   onNavigate: (screen: AppScreen) => void;
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
@@ -158,6 +162,7 @@ export function DashboardView({
   onBulkDeleteClips,
   onUpdateSubmissionStatus,
   onUpdateClipPublishStatus,
+  onUpdateClipAutoTags,
   onDeleteClip,
   onNavigate,
   onNotify,
@@ -189,6 +194,45 @@ export function DashboardView({
   const batchAbortRef = useRef<AbortController | null>(null);
   const [decisionByClip, setDecisionByClip] = useState<Record<string, AiDecisionVerdict>>({});
   const [scoringClipId, setScoringClipId] = useState<string | null>(null);
+  const [taggingClipId, setTaggingClipId] = useState<string | null>(null);
+
+  async function handleAutoTagClip(clip: ClipItem) {
+    setTaggingClipId(clip.id);
+    try {
+      const matchedSource = sources.find((s) => s.id === clip.sourceId);
+      const res = await fetch('/api/ai/auto-tag', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transcript: clip.episodeTranscript || clip.transcriptSnippet,
+          hook: clip.hook,
+          caption: clip.caption,
+          campaignName: clip.campaignName || matchedSource?.campaignRules?.title || '',
+          rulesSummary: matchedSource?.campaignRules?.rulesSummary || '',
+          requiredHashtags: matchedSource?.campaignRules?.requiredHashtags || [],
+          bannedWords,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        autoTags?: ClipAutoTagResult;
+        error?: string;
+      };
+      if (!res.ok || !payload.autoTags) {
+        throw new Error(payload.error || `Auto-tagging failed (HTTP ${res.status}).`);
+      }
+      onUpdateClipAutoTags?.(clip.id, payload.autoTags);
+      onNotify(
+        isAr
+          ? `تم تحليل النص وإضافة ${payload.autoTags.campaignTags.length} وسوم و${payload.autoTags.complianceBadges.length} شارات امتثال.`
+          : `Auto-tagged ${payload.autoTags.campaignTags.length} campaign tag(s) & ${payload.autoTags.complianceBadges.length} compliance badge(s).`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Auto-tagging failed.', 'error');
+    } finally {
+      setTaggingClipId(null);
+    }
+  }
 
   async function handleScoreClip(clip: ClipItem) {
     setScoringClipId(clip.id);
@@ -1080,6 +1124,9 @@ export function DashboardView({
                             <AiDecisionBadge verdict={decisionByClip[clip.id]} isAr={isAr} compact />
                           </div>
                         )}
+                        {clip.autoTags && (
+                          <ClipAutoTagBadges autoTags={clip.autoTags} isAr={isAr} compact />
+                        )}
                       </div>
                       </div>
 
@@ -1119,6 +1166,24 @@ export function DashboardView({
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           ) : (
                             <Gauge className="w-3.5 h-3.5 text-[#E8590C]" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleAutoTagClip(clip)}
+                          disabled={taggingClipId === clip.id}
+                          aria-label={`Auto-tag ${clip.hook}`}
+                          title={
+                            isAr
+                              ? 'وسم تلقائي للنص (حملة، منصات، شارات امتثال)'
+                              : 'Auto-tag transcript (campaign tags, platforms & compliance badges)'
+                          }
+                          className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          {taggingClipId === clip.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Tag className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
                           )}
                         </button>
                         <button

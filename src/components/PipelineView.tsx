@@ -54,6 +54,9 @@ import {
   resolveAutomationConfig,
 } from '../utils/automationHelpers';
 import { partitionReferenceMaterials } from '../utils/referenceMaterials';
+import { mergeAutoTagsIntoHashtags } from '../utils/autoTagHelpers';
+import type { ClipAutoTagResult } from '../types/clipflow';
+import { ClipAutoTagBadges } from './ClipAutoTagBadges';
 import { PipelineAutomationBar } from './PipelineAutomationBar';
 
 function getBlockedSubtitle(kind: PipelineNode['kind']): string {
@@ -91,6 +94,7 @@ interface PipelineViewProps {
   onAddCampaignTopics?: (topics: CustomTopic[]) => void;
   onApplyWinningTheme: (theme: ClipFlowSettings['theme']) => void;
   onCreateClipFromRun?: (clip: ClipItem) => void;
+  onUpdateClipAutoTags?: (clipId: string, autoTags: ClipAutoTagResult) => void;
   onOpenDashboard?: () => void;
   onOpenTopicAutomation?: () => void;
   onUpdateSettings?: (settings: ClipFlowSettings) => void;
@@ -115,6 +119,7 @@ export function PipelineView({
   onAddCampaignTopics,
   onApplyWinningTheme,
   onCreateClipFromRun,
+  onUpdateClipAutoTags,
   onOpenDashboard,
   onOpenTopicAutomation,
   onUpdateSettings,
@@ -415,6 +420,8 @@ export function PipelineView({
             .catch(() => null)
         : Promise.resolve(null);
 
+    let autoTagResult: ClipAutoTagResult | null = null;
+
     transcribePromise.then((t) => {
       if (t) {
         liveTranscript = t;
@@ -423,6 +430,33 @@ export function PipelineView({
     });
     decisionPromise.then((v) => {
       if (v) decisionVerdict = v;
+    });
+
+    const autoTagPromise: Promise<ClipAutoTagResult | null> =
+      autoCfg.autoFixNeutralityAndTags && nextSource
+        ? transcribePromise
+            .then((maybeLive) =>
+              fetch('/api/ai/auto-tag', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  transcript: maybeLive || sampleTranscript,
+                  hook: effectiveHook,
+                  caption: effectiveCaption,
+                  campaignName: nextSource.campaignRules?.title ?? '',
+                  rulesSummary: nextSource.campaignRules?.rulesSummary ?? '',
+                  requiredHashtags: nextSource.campaignRules?.requiredHashtags ?? [],
+                  bannedWords: settings.bannedWords,
+                }),
+              })
+            )
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d: { autoTags?: ClipAutoTagResult } | null) => d?.autoTags ?? null)
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    autoTagPromise.then((tags) => {
+      if (tags) autoTagResult = tags;
     });
 
     let working: PipelineNode[] = sequence.map((n) => ({
@@ -829,6 +863,23 @@ export function PipelineView({
             }
           }
           if (generatedClip) {
+            if (autoTagResult) {
+              generatedClip = {
+                ...generatedClip,
+                autoTags: autoTagResult,
+                hashtags: mergeAutoTagsIntoHashtags(
+                  generatedClip.hashtags,
+                  autoTagResult.campaignTags,
+                  12
+                ),
+              };
+              onAppendLog({
+                nodeTitle: 'Auto-Tag AI',
+                level: 'success',
+                message: `Tagged ${autoTagResult.campaignTags.join(' ')} · ${autoTagResult.platformCategories.map((p) => p.category).join(', ')} · ${autoTagResult.complianceBadges.map((b) => b.label).join(', ')}.`,
+              });
+            }
+            const createdId = generatedClip.id;
             onCreateClipFromRun?.(generatedClip);
             setCreatedClipInfo(generatedClip);
             onAppendLog({
@@ -836,6 +887,30 @@ export function PipelineView({
               level: 'success',
               message: `Created ${generatedClip.status === 'scheduled' ? 'Scheduled' : 'Review'} clip (${generatedClip.id}) from "${generatedClip.sourceTitle}" at slot ${generatedClip.scheduleSlot}.`,
             });
+            if (!autoTagResult && autoCfg.autoFixNeutralityAndTags) {
+              void autoTagPromise.then((lateTags) => {
+                if (!lateTags) return;
+                onUpdateClipAutoTags?.(createdId, lateTags);
+                setCreatedClipInfo((prev) =>
+                  prev && prev.id === createdId
+                    ? {
+                        ...prev,
+                        autoTags: lateTags,
+                        hashtags: mergeAutoTagsIntoHashtags(
+                          prev.hashtags,
+                          lateTags.campaignTags,
+                          12
+                        ),
+                      }
+                    : prev
+                );
+                onAppendLog({
+                  nodeTitle: 'Auto-Tag AI',
+                  level: 'success',
+                  message: `Tagged ${lateTags.campaignTags.join(' ')} · ${lateTags.complianceBadges.map((b) => b.label).join(', ')}.`,
+                });
+              });
+            }
           }
           setIsRunning(false);
           onMarkRunComplete();
@@ -1131,6 +1206,11 @@ export function PipelineView({
               <div dir="auto" className="bidi-text text-xs opacity-90 truncate mt-0.5">
                 {createdClipInfo.sourceTitle} · {TOPIC_META[createdClipInfo.topic].tag} · {createdClipInfo.hook}
               </div>
+              {createdClipInfo.autoTags && (
+                <div className="mt-2">
+                  <ClipAutoTagBadges autoTags={createdClipInfo.autoTags} isAr={isAr} />
+                </div>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">

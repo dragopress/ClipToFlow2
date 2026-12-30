@@ -19,6 +19,7 @@ import { createInitialState } from './data/defaults';
 import type {
   AppScreen,
   CampaignPublishPayload,
+  ClipAutoTagResult,
   ClipFlowSettings,
   ClipFlowState,
   ClipItem,
@@ -56,6 +57,7 @@ import {
 import { getCopy } from './utils/i18n';
 import { buildClipFromCampaignSource } from './utils/postPack';
 import { resolveAutomationConfig } from './utils/automationHelpers';
+import { mergeAutoTagsIntoHashtags } from './utils/autoTagHelpers';
 import { parseLaunchAction } from './utils/pwa';
 import { findBestSourceForTheme } from './utils/sourceCategories';
 import { clearState, loadState, saveState } from './utils/storage';
@@ -848,6 +850,21 @@ export default function App() {
     }));
   }
 
+  function handleUpdateClipAutoTags(clipId: string, autoTags: ClipAutoTagResult) {
+    setState((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === clipId
+          ? {
+              ...c,
+              autoTags,
+              hashtags: mergeAutoTagsIntoHashtags(c.hashtags, autoTags.campaignTags, 12),
+            }
+          : c
+      ),
+    }));
+  }
+
   function handleDeleteClip(clipId: string) {
     setState((prev) => ({
       ...prev,
@@ -1024,6 +1041,7 @@ export default function App() {
             onBulkDeleteClips={handleBulkDeleteClips}
             onUpdateSubmissionStatus={handleUpdateSubmissionStatus}
             onUpdateClipPublishStatus={handleUpdateClipPublishStatus}
+            onUpdateClipAutoTags={handleUpdateClipAutoTags}
             onDeleteClip={handleDeleteClip}
             onNavigate={setActiveScreen}
             onNotify={notify}
@@ -1065,6 +1083,7 @@ export default function App() {
                 'success'
               );
             }}
+            onUpdateClipAutoTags={handleUpdateClipAutoTags}
             onOpenDashboard={() => setActiveScreen('dashboard')}
             onOpenTopicAutomation={() => setTopicModalOpen(true)}
             onUpdateSettings={handleUpdateSettings}

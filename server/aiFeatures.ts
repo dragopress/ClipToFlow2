@@ -19,6 +19,10 @@ import {
   MAX_TRANSCRIBE_AUDIO_BYTES,
   resolveTranscribeAudioMimeType,
 } from '../src/utils/publishHelpers.ts';
+import {
+  sanitizeAutoTagResponse,
+  validateAutoTagInput,
+} from '../src/utils/autoTagHelpers.ts';
 import { validatePublicCampaignUrl } from '../src/utils/campaign.ts';
 
 // Audio transcription requires v1beta (SDK 3.0+ defaults to v1).
@@ -739,6 +743,129 @@ export function registerAiFeatureRoutes(app: Express): void {
       res.json({ transcript, model: 'gemini-3.5-transcribe' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'URL transcription failed.';
+      res.status(mapAiHttpStatus(err)).json({ error: msg });
+    }
+  });
+
+  /**
+   * 8. Transcript LLM Auto-Tagging (campaign tags, platform categories, compliance badges)
+   *    Uses gemini-helium via ai.interactions.create with structured JSON schema output.
+   */
+  app.post('/api/ai/auto-tag', async (req, res) => {
+    const ai = getStandardAiClient();
+    if (!ai) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const validated = validateAutoTagInput((req.body ?? {}) as Record<string, unknown>);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error || 'Invalid auto-tag input.' });
+      return;
+    }
+
+    const promptParts = [
+      'Analyze this short-form video clip transcript and metadata for ClipFlow.',
+      'Assign:',
+      '1. campaignTags: 3 to 8 concise, relevant hashtags (e.g. "#Science", "#AI") grounded in the transcript and campaign context.',
+      '2. platformCategories: 2 to 4 best-fit target platform categories using ONLY platform values: youtube_shorts, instagram_reels, tiktok, linkedin, x_video. Provide a short category name (e.g. "Education", "Tech & AI", "Debate & Commentary", "Entertainment") and fitScore (0-100).',
+      '3. complianceBadges: 1 to 4 relevant compliance badges using ONLY id values: brand_safe, neutral_balanced, disclosure_required, age_appropriate, copyright_check, sensitive_topic, needs_review. Give a concise 1-sentence reason grounded strictly in the text.',
+      '4. summary: one concise sentence summarizing why these tags and compliance checks fit.',
+      '',
+      validated.campaignName ? `Campaign: ${validated.campaignName}` : '',
+      validated.requiredHashtags.length > 0
+        ? `Required campaign hashtags: ${validated.requiredHashtags.join(', ')}`
+        : '',
+      validated.rulesSummary ? `Campaign rules: ${validated.rulesSummary}` : '',
+      validated.bannedWords.length > 0
+        ? `Watchlist terms: ${validated.bannedWords.join(', ')}`
+        : '',
+      validated.hook ? `Hook: ${validated.hook}` : '',
+      validated.caption ? `Caption: ${validated.caption}` : '',
+      validated.transcript ? `Transcript:\n${validated.transcript}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: promptParts,
+        system_instruction:
+          'You are a careful short-form video compliance and taxonomy analyst. Return strictly structured JSON grounded only in the provided text. Flag disclosure_required for sponsored/campaign promotional content, needs_review for unverified claims or risky language, and brand_safe/neutral_balanced only when genuinely respectful and balanced.',
+        generation_config: { thinking_level: 'low' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              campaignTags: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '3 to 8 concise relevant hashtags starting with #.',
+              },
+              platformCategories: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    platform: {
+                      type: 'string',
+                      enum: ['youtube_shorts', 'instagram_reels', 'tiktok', 'linkedin', 'x_video'],
+                    },
+                    category: { type: 'string' },
+                    fitScore: { type: 'integer' },
+                  },
+                  required: ['platform', 'category', 'fitScore'],
+                },
+              },
+              complianceBadges: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: {
+                      type: 'string',
+                      enum: [
+                        'brand_safe',
+                        'neutral_balanced',
+                        'disclosure_required',
+                        'age_appropriate',
+                        'copyright_check',
+                        'sensitive_topic',
+                        'needs_review',
+                      ],
+                    },
+                    reason: { type: 'string' },
+                  },
+                  required: ['id', 'reason'],
+                },
+              },
+              summary: { type: 'string' },
+            },
+            required: ['campaignTags', 'platformCategories', 'complianceBadges', 'summary'],
+          },
+        },
+      });
+
+      const rawText = (interaction.output_text ?? '').trim();
+      const parsed = safeJsonParse(rawText);
+      if (!parsed) {
+        res.status(502).json({ error: 'Model returned invalid JSON for auto-tagging.' });
+        return;
+      }
+
+      const autoTags = sanitizeAutoTagResponse(parsed, {
+        requiredHashtags: validated.requiredHashtags,
+        model: 'gemini-helium',
+      });
+      res.json({ autoTags, model: 'gemini-helium' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'LLM auto-tagging failed.';
       res.status(mapAiHttpStatus(err)).json({ error: msg });
     }
   });

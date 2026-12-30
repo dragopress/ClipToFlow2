@@ -199,6 +199,31 @@ export function toFirestoreClip(ownerId: string, clip: ClipItem): Record<string,
   if (clip.customTopicId) out.customTopicId = clampString(clip.customTopicId, 128);
   if (clip.customTopicLabel) out.customTopicLabel = clampString(clip.customTopicLabel, 120);
   if (clip.customTopicTag) out.customTopicTag = clampString(clip.customTopicTag, 80);
+  if (clip.autoTags && typeof clip.autoTags === 'object') {
+    out.autoTags = {
+      campaignTags: (clip.autoTags.campaignTags ?? [])
+        .slice(0, 8)
+        .map((t) => clampString(String(t ?? ''), 48)),
+      platformCategories: (clip.autoTags.platformCategories ?? [])
+        .slice(0, 5)
+        .map((c) => ({
+          platform: clampString(String(c.platform ?? ''), 32),
+          category: clampString(String(c.category ?? ''), 48),
+          fitScore: clampNumber(c.fitScore, 0, 100),
+        })),
+      complianceBadges: (clip.autoTags.complianceBadges ?? [])
+        .slice(0, 6)
+        .map((b) => ({
+          id: clampString(String(b.id ?? ''), 40),
+          label: clampString(String(b.label ?? ''), 48),
+          tone: b.tone === 'emerald' || b.tone === 'red' ? b.tone : 'amber',
+          reason: clampString(String(b.reason ?? ''), 180),
+        })),
+      summary: clampString(String(clip.autoTags.summary ?? ''), 260),
+      analyzedAt: clampString(String(clip.autoTags.analyzedAt ?? ''), 64),
+      model: clampString(String(clip.autoTags.model ?? 'gemini-helium'), 64),
+    };
+  }
   return stripUndefinedDeep(out);
 }
 
