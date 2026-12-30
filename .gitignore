@@ -7,7 +7,7 @@ coverage/
 .env*
 !.env.example
 .oauth.local.json
-data/
+/data/
 *.keystore
 *.jks
 app-release-signed.apk
