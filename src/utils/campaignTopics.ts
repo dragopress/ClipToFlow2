@@ -1,12 +1,17 @@
 import { DEFAULT_CTA, TOPIC_META } from '../data/defaults';
 import type {
   CampaignInspection,
+  CampaignReferenceMaterial,
   CampaignRuleCheck,
   CustomTopic,
   PlannedTopicItem,
   SourceItem,
   TopicId,
 } from '../types/clipflow';
+import {
+  extractReferenceMaterialsFromText,
+  mergeReferenceMaterials,
+} from './referenceMaterials';
 
 const GENERIC_HASHTAGS = new Set([
   'fyp',
@@ -626,6 +631,23 @@ export function buildOfflineCampaignInspection(
     tag: t.tag,
   }));
 
+  const referenceMaterials = extractReferenceMaterialsFromText(cleanRules, cleanUrl);
+  if (referenceMaterials.length > 0) {
+    const docs = referenceMaterials.filter((r) => r.kind === 'doc').length;
+    const videos = referenceMaterials.filter((r) => r.kind === 'video').length;
+    const images = referenceMaterials.filter((r) => r.kind === 'image').length;
+    const summaryParts = [
+      docs > 0 ? `${docs} doc${docs === 1 ? '' : 's'}` : null,
+      videos > 0 ? `${videos} video${videos === 1 ? '' : 's'}` : null,
+      images > 0 ? `${images} image${images === 1 ? '' : 's'}` : null,
+    ].filter(Boolean);
+    checks.push({
+      label: 'Reference materials',
+      status: 'pass',
+      detail: `Found ${summaryParts.join(', ')} in pasted rules.`,
+    });
+  }
+
   return {
     title,
     url: cleanUrl,
@@ -640,6 +662,7 @@ export function buildOfflineCampaignInspection(
     checkedAt,
     checks,
     suggestedTopics,
+    ...(referenceMaterials.length > 0 ? { referenceMaterials } : {}),
   };
 }
 
@@ -671,6 +694,7 @@ export function buildAutoSourceFromLink(
     permission?: boolean;
     licenseFound?: boolean;
     rulesSummary?: string;
+    referenceMaterials?: CampaignReferenceMaterial[];
   }
 ): AutoSourceLinkResult {
   const cleanUrl = url.trim();
@@ -740,6 +764,11 @@ export function buildAutoSourceFromLink(
     tag: '#topic_debate',
   };
 
+  const referenceMaterials = mergeReferenceMaterials(
+    baseInspection.referenceMaterials,
+    overrides?.referenceMaterials
+  );
+
   const campaignRules: CampaignInspection = {
     ...baseInspection,
     title: cleanTitle,
@@ -747,6 +776,7 @@ export function buildAutoSourceFromLink(
     license: license || 'License proof not found',
     permission,
     rulesSummary,
+    ...(referenceMaterials.length > 0 ? { referenceMaterials } : {}),
     suggestedTopics:
       derivedTopics.length > 0
         ? derivedTopics.slice(0, 4).map((t) => ({

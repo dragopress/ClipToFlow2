@@ -19,6 +19,7 @@ import { createInitialState } from './data/defaults';
 import type {
   AppScreen,
   CampaignPublishPayload,
+  ClipAutoTagResult,
   ClipFlowSettings,
   ClipFlowState,
   ClipItem,
@@ -27,6 +28,8 @@ import type {
   FlowLogEntry,
   PipelineNode,
   PlannedTopicItem,
+  PlatformPublishRecord,
+  PublishPlatform,
   ReelVideoScript,
   SourceItem,
   SubmissionStatus,
@@ -52,6 +55,9 @@ import {
   testConnection,
 } from './utils/firestoreSync';
 import { getCopy } from './utils/i18n';
+import { buildClipFromCampaignSource } from './utils/postPack';
+import { resolveAutomationConfig } from './utils/automationHelpers';
+import { mergeAutoTagsIntoHashtags } from './utils/autoTagHelpers';
 import { parseLaunchAction } from './utils/pwa';
 import { findBestSourceForTheme } from './utils/sourceCategories';
 import { clearState, loadState, saveState } from './utils/storage';
@@ -600,6 +606,47 @@ export default function App() {
     setVideoModalOpen(true);
   }
 
+  function handleSaveAndBuildFromMedia(source: SourceItem) {
+    const newClip = buildClipFromCampaignSource({
+      source,
+      publishTimes: state.settings.publishTimes,
+      existingClips: state.clips,
+      uiLanguage: state.settings.uiLanguage,
+      campaignTopics: state.campaignTopics ?? [],
+    });
+
+    setState((prev) => ({
+      ...prev,
+      clips: [newClip, ...prev.clips],
+      logs: [
+        {
+          id: `log-${Date.now()}`,
+          timestamp: nowHHMM(),
+          nodeTitle: 'Check Campaign Rules',
+          level: 'success' as const,
+          message: `Created & saved clip from campaign media: "${newClip.hook}" (${newClip.scheduleSlot} · Review).`,
+        },
+        ...prev.logs,
+      ].slice(0, 60),
+    }));
+
+    notify(
+      state.settings.uiLanguage === 'ar'
+        ? `تم إنشاء وحفظ مقطع جديد من وسائط "${source.title}" في قائمة المراجعة.`
+        : `Created & saved clip from "${source.title}" media (Review queue · ${newClip.scheduleSlot}).`,
+      'success'
+    );
+
+    setVideoModalClip(newClip);
+    setVideoModalSource(source);
+    setVideoModalScript(null);
+    setVideoModalTopic(newClip.topic);
+    setVideoModalMode('video');
+    setVideoAutoAudioOnOpen(true);
+    setVideoAutoBgOnOpen(true);
+    setVideoModalOpen(true);
+  }
+
   function openSlideshowForSource(source: SourceItem) {
     setVideoModalClip(null);
     setVideoModalSource(source);
@@ -753,6 +800,69 @@ export default function App() {
       ].slice(0, 60),
     }));
     notify(`Submission marked "${submissionStatus}".`, 'success');
+  }
+
+  function handleUpdateClipPublishStatus(
+    clipId: string,
+    patch: Partial<Record<PublishPlatform, PlatformPublishRecord>>
+  ) {
+    const targetClip = state.clips.find((c) => c.id === clipId);
+    const autoCfg = resolveAutomationConfig(state.settings);
+    if (
+      autoCfg.webhookEnabled &&
+      autoCfg.alertOnPublishFailure &&
+      autoCfg.webhookUrl.startsWith('https://')
+    ) {
+      (Object.entries(patch) as Array<[PublishPlatform, PlatformPublishRecord]>).forEach(
+        ([platform, rec]) => {
+          if (rec?.state === 'error') {
+            fetch('/api/automation/webhook', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                webhookUrl: autoCfg.webhookUrl,
+                event: 'publish_failed',
+                title: `Publish failed on ${platform}`,
+                message: rec.message || `Clip "${targetClip?.hook ?? clipId}" failed to publish.`,
+                clipId,
+                platform,
+                campaignName: targetClip?.campaignName,
+              }),
+            }).catch(() => {});
+          }
+        }
+      );
+    }
+
+    setState((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === clipId
+          ? {
+              ...c,
+              publishStatus: {
+                ...(c.publishStatus ?? {}),
+                ...patch,
+              },
+            }
+          : c
+      ),
+    }));
+  }
+
+  function handleUpdateClipAutoTags(clipId: string, autoTags: ClipAutoTagResult) {
+    setState((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) =>
+        c.id === clipId
+          ? {
+              ...c,
+              autoTags,
+              hashtags: mergeAutoTagsIntoHashtags(c.hashtags, autoTags.campaignTags, 12),
+            }
+          : c
+      ),
+    }));
   }
 
   function handleDeleteClip(clipId: string) {
@@ -917,6 +1027,7 @@ export default function App() {
             lastRunAt={state.lastRunAt}
             bannedWords={state.settings.bannedWords}
             neutralReplacements={state.settings.neutralReplacements}
+            socialLinks={state.settings.socialLinks}
             onToggleColorMode={handleToggleColorMode}
             onRunFlow={handleRunFlowFromDashboard}
             onNewClip={openNewClipModal}
@@ -929,6 +1040,8 @@ export default function App() {
             onBulkUpdateClipStatus={handleBulkUpdateClipStatus}
             onBulkDeleteClips={handleBulkDeleteClips}
             onUpdateSubmissionStatus={handleUpdateSubmissionStatus}
+            onUpdateClipPublishStatus={handleUpdateClipPublishStatus}
+            onUpdateClipAutoTags={handleUpdateClipAutoTags}
             onDeleteClip={handleDeleteClip}
             onNavigate={setActiveScreen}
             onNotify={notify}
@@ -961,13 +1074,20 @@ export default function App() {
               }));
               notify(
                 state.settings.uiLanguage === 'ar'
-                  ? `تم إنشاء مقطع جديد للمراجعة (${clip.scheduleSlot}).`
-                  : `Created new Review clip from "${clip.sourceTitle}" (${clip.scheduleSlot}).`,
+                  ? clip.status === 'scheduled'
+                    ? `تم جدولة المقطع تلقائياً (${clip.scheduleSlot}).`
+                    : `تم إنشاء مقطع جديد للمراجعة (${clip.scheduleSlot}).`
+                  : clip.status === 'scheduled'
+                    ? `Auto-scheduled clip from "${clip.sourceTitle}" (${clip.scheduleSlot}).`
+                    : `Created new Review clip from "${clip.sourceTitle}" (${clip.scheduleSlot}).`,
                 'success'
               );
             }}
+            onUpdateClipAutoTags={handleUpdateClipAutoTags}
             onOpenDashboard={() => setActiveScreen('dashboard')}
             onOpenTopicAutomation={() => setTopicModalOpen(true)}
+            onUpdateSettings={handleUpdateSettings}
+            onOpenSettings={() => setActiveScreen('settings')}
             onMarkRunComplete={() =>
               setState((prev) => ({ ...prev, lastRunAt: `Today, ${nowHHMM()}` }))
             }
@@ -983,6 +1103,7 @@ export default function App() {
             onChangeSources={handleChangeSources}
             onFindMomentsForSource={(id) => openMomentFinder(id)}
             onGenerateVideoForSource={openVideoGeneratorForSource}
+            onSaveAndBuildFromMedia={handleSaveAndBuildFromMedia}
             onOpenSlideshowForSource={openSlideshowForSource}
             onNotify={notify}
           />

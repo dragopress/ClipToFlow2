@@ -25,6 +25,16 @@ export interface CustomTopic {
   createdAt: string;
 }
 
+export type ReferenceMaterialKind = 'doc' | 'video' | 'image';
+
+export interface CampaignReferenceMaterial {
+  url: string;
+  kind: ReferenceMaterialKind;
+  title: string;
+  source?: 'page' | 'rules' | 'ai';
+  isSourceFootage?: boolean;
+}
+
 export interface CampaignInspection {
   title: string;
   url: string;
@@ -43,6 +53,7 @@ export interface CampaignInspection {
     labelAr?: string;
     tag?: string;
   }>;
+  referenceMaterials?: CampaignReferenceMaterial[];
 }
 
 export interface SourceItem {
@@ -65,6 +76,62 @@ export type SubmissionStatus =
   | 'approved'
   | 'paid'
   | 'rejected';
+
+export type PublishPlatform = 'instagram' | 'tiktok' | 'youtube';
+
+export type PlatformPublishState =
+  | 'queued'
+  | 'uploading'
+  | 'processing'
+  | 'sent_to_inbox'
+  | 'published'
+  | 'error';
+
+export interface PlatformPublishRecord {
+  state: PlatformPublishState;
+  remoteId?: string;
+  permalink?: string;
+  message?: string;
+  updatedAt: string;
+}
+
+export type PlatformCategory =
+  | 'youtube_shorts'
+  | 'instagram_reels'
+  | 'tiktok'
+  | 'linkedin'
+  | 'x_video';
+
+export type ComplianceBadgeId =
+  | 'brand_safe'
+  | 'neutral_balanced'
+  | 'disclosure_required'
+  | 'age_appropriate'
+  | 'copyright_check'
+  | 'sensitive_topic'
+  | 'needs_review';
+
+export interface ClipPlatformCategoryTag {
+  platform: PlatformCategory;
+  category: string;
+  fitScore: number; // 0..100
+}
+
+export interface ClipComplianceBadge {
+  id: ComplianceBadgeId;
+  label: string;
+  tone: 'emerald' | 'amber' | 'red';
+  reason: string;
+}
+
+export interface ClipAutoTagResult {
+  campaignTags: string[];
+  platformCategories: ClipPlatformCategoryTag[];
+  complianceBadges: ClipComplianceBadge[];
+  summary: string;
+  analyzedAt: string;
+  model: string;
+}
 
 export interface ClipItem {
   id: string;
@@ -97,6 +164,8 @@ export interface ClipItem {
   customTopicId?: string;
   customTopicLabel?: string;
   customTopicTag?: string;
+  publishStatus?: Partial<Record<PublishPlatform, PlatformPublishRecord>>;
+  autoTags?: ClipAutoTagResult;
 }
 
 export interface MomentCandidate {
@@ -210,12 +279,18 @@ export type PipelineNodeKind =
   | 'topic_finder'
   | 'moment'
   | 'hook'
+  | 'duplicate_check'
   | 'cut'
   | 'captions'
   | 'neutrality'
+  | 'campaign_check'
+  | 'approval_gate'
   | 'publish'
+  | 'cross_publish'
+  | 'submission_tracker'
   | 'comments'
   | 'doubledown'
+  | 'error_handler'
   | 'custom';
 
 export interface PipelineNode {
@@ -266,6 +341,19 @@ export interface PlatformLoginState {
   signedInAt?: string;
 }
 
+export interface AutomationConfig {
+  autoScoreDecision: boolean;
+  autoTranscribeSource: boolean;
+  autoFixNeutralityAndTags: boolean;
+  autoPickBestSlot: boolean;
+  autoApproveEnabled: boolean;
+  autoApproveThreshold: number;
+  webhookEnabled: boolean;
+  webhookUrl: string;
+  alertOnDeadline: boolean;
+  alertOnPublishFailure: boolean;
+}
+
 export interface ClipFlowSettings {
   theme: ThemePreference;
   autoTopicLock: boolean;
@@ -282,6 +370,7 @@ export interface ClipFlowSettings {
   socialLinks?: Record<SocialPlatformId, string>;
   aiLinks?: Record<AiPlatformId, string>;
   connectedLogins?: Partial<Record<SocialPlatformId | AiPlatformId, PlatformLoginState>>;
+  automation?: AutomationConfig;
 }
 
 export interface NeutralityMatch {

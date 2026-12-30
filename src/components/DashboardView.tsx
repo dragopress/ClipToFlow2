@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Eye,
   Film,
+  Gauge,
   Link2,
   List,
   Loader2,
@@ -19,8 +20,10 @@ import {
   Pencil,
   Play,
   Send,
+  Share2,
   Sparkles,
   Sun,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
@@ -28,10 +31,14 @@ import { TOPIC_META } from '../data/defaults';
 import type {
   AppScreen,
   CampaignPublishPayload,
+  ClipAutoTagResult,
   ClipItem,
   ClipStatus,
   CustomTopic,
   FlowLogEntry,
+  PlatformPublishRecord,
+  PublishPlatform,
+  SocialPlatformId,
   SourceItem,
   SubmissionStatus,
   ThemePreference,
@@ -62,7 +69,13 @@ import {
   computeWaveformPeaks,
   renderReelToWebm,
 } from '../utils/videoRenderer';
+import type { AiDecisionVerdict } from '../utils/aiHelpers';
+import { computeDeadlineAlerts } from '../utils/publishHelpers';
+import { AiDecisionBadge } from './AiDecisionBadge';
+import { ClipAutoTagBadges } from './ClipAutoTagBadges';
+import { BatchPublishModal } from './BatchPublishModal';
 import { PublishClipModal } from './PublishClipModal';
+import { QuickShareModal } from './QuickShareModal';
 import { ReelPreview } from './ReelPreview';
 import { SwipeableClipCard } from './SwipeableClipCard';
 
@@ -83,6 +96,7 @@ interface DashboardViewProps {
   lastRunAt: string | null;
   bannedWords?: string[];
   neutralReplacements?: Record<string, string>;
+  socialLinks?: Partial<Record<SocialPlatformId, string>>;
   onToggleColorMode: () => void;
   onRunFlow: () => void;
   onNewClip: () => void;
@@ -99,6 +113,11 @@ interface DashboardViewProps {
   onBulkUpdateClipStatus?: (clipIds: string[], status: ClipStatus) => void;
   onBulkDeleteClips?: (clipIds: string[]) => void;
   onUpdateSubmissionStatus: (clipId: string, submissionStatus: SubmissionStatus) => void;
+  onUpdateClipPublishStatus?: (
+    clipId: string,
+    patch: Partial<Record<PublishPlatform, PlatformPublishRecord>>
+  ) => void;
+  onUpdateClipAutoTags?: (clipId: string, autoTags: ClipAutoTagResult) => void;
   onDeleteClip: (clipId: string) => void;
   onNavigate: (screen: AppScreen) => void;
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
@@ -129,6 +148,7 @@ export function DashboardView({
   lastRunAt,
   bannedWords = [],
   neutralReplacements = {},
+  socialLinks,
   onToggleColorMode,
   onRunFlow,
   onNewClip,
@@ -141,6 +161,8 @@ export function DashboardView({
   onBulkUpdateClipStatus,
   onBulkDeleteClips,
   onUpdateSubmissionStatus,
+  onUpdateClipPublishStatus,
+  onUpdateClipAutoTags,
   onDeleteClip,
   onNavigate,
   onNotify,
@@ -148,6 +170,8 @@ export function DashboardView({
   const isAr = uiLanguage === 'ar';
   const [previewClip, setPreviewClip] = useState<ClipItem | null>(null);
   const [directPublishClip, setDirectPublishClip] = useState<ClipItem | null>(null);
+  const [batchPublishOpen, setBatchPublishOpen] = useState(false);
+  const [quickShareClip, setQuickShareClip] = useState<ClipItem | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'review' | 'scheduled' | 'published' | 'rejected'>('all');
   const [queueView, setQueueView] = useState<'list' | 'calendar'>('list');
@@ -168,6 +192,80 @@ export function DashboardView({
     itemProgress: number;
   } | null>(null);
   const batchAbortRef = useRef<AbortController | null>(null);
+  const [decisionByClip, setDecisionByClip] = useState<Record<string, AiDecisionVerdict>>({});
+  const [scoringClipId, setScoringClipId] = useState<string | null>(null);
+  const [taggingClipId, setTaggingClipId] = useState<string | null>(null);
+
+  async function handleAutoTagClip(clip: ClipItem) {
+    setTaggingClipId(clip.id);
+    try {
+      const matchedSource = sources.find((s) => s.id === clip.sourceId);
+      const res = await fetch('/api/ai/auto-tag', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transcript: clip.episodeTranscript || clip.transcriptSnippet,
+          hook: clip.hook,
+          caption: clip.caption,
+          campaignName: clip.campaignName || matchedSource?.campaignRules?.title || '',
+          rulesSummary: matchedSource?.campaignRules?.rulesSummary || '',
+          requiredHashtags: matchedSource?.campaignRules?.requiredHashtags || [],
+          bannedWords,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        autoTags?: ClipAutoTagResult;
+        error?: string;
+      };
+      if (!res.ok || !payload.autoTags) {
+        throw new Error(payload.error || `Auto-tagging failed (HTTP ${res.status}).`);
+      }
+      onUpdateClipAutoTags?.(clip.id, payload.autoTags);
+      onNotify(
+        isAr
+          ? `تم تحليل النص وإضافة ${payload.autoTags.campaignTags.length} وسوم و${payload.autoTags.complianceBadges.length} شارات امتثال.`
+          : `Auto-tagged ${payload.autoTags.campaignTags.length} campaign tag(s) & ${payload.autoTags.complianceBadges.length} compliance badge(s).`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Auto-tagging failed.', 'error');
+    } finally {
+      setTaggingClipId(null);
+    }
+  }
+
+  async function handleScoreClip(clip: ClipItem) {
+    setScoringClipId(clip.id);
+    try {
+      const res = await fetch('/api/ai/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'clip',
+          title: clip.sourceTitle,
+          hook: clip.hook,
+          caption: clip.caption,
+          permissionFlag: true,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        verdict?: AiDecisionVerdict;
+        error?: string;
+      };
+      if (!res.ok || !payload.verdict) {
+        throw new Error(payload.error || `Scoring failed (HTTP ${res.status}).`);
+      }
+      setDecisionByClip((prev) => ({ ...prev, [clip.id]: payload.verdict! }));
+      onNotify(
+        `Clip score: ${payload.verdict.summaryBadge}${payload.verdict.hookScore !== null ? ` (${payload.verdict.hookScore.toFixed(1)}/4 hook)` : ''}`,
+        'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Decision AI scoring failed.', 'error');
+    } finally {
+      setScoringClipId(null);
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -203,6 +301,7 @@ export function DashboardView({
   }, [clips]);
 
   const payoutSummary = useMemo(() => computePayoutSummary(clips), [clips]);
+  const deadlineAlerts = useMemo(() => computeDeadlineAlerts(clips, nowMs), [clips, nowMs]);
 
   const visibleClips = useMemo(() => {
     if (statusFilter === 'all') return clips;
@@ -600,6 +699,49 @@ export function DashboardView({
         </div>
       </section>
 
+      {/* Campaign Deadline Alerts Banner */}
+      {deadlineAlerts.length > 0 && (
+        <section
+          aria-label={isAr ? 'تنبيهات مواعيد تسليم الحملات' : 'Campaign deadline alerts'}
+          className="rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Clock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="font-semibold text-amber-900 dark:text-amber-200">
+                {isAr
+                  ? `${deadlineAlerts.length} حملات بانتظار تسليم الرابط المباشر`
+                  : `${deadlineAlerts.length} published campaign clip${deadlineAlerts.length === 1 ? '' : 's'} awaiting link submission`}
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-amber-800 dark:text-amber-300">
+                {deadlineAlerts.slice(0, 3).map((alert) => (
+                  <span key={alert.clipId} className="inline-flex items-center gap-1.5">
+                    <span className="font-medium truncate max-w-[180px]">
+                      {alert.campaignName || alert.hook}
+                    </span>
+                    <span
+                      dir="ltr"
+                      className={`font-mono font-semibold ${
+                        alert.expired ? 'text-red-700 dark:text-red-400' : ''
+                      }`}
+                    >
+                      {alert.expired ? copy.deadlineExpired : alert.label}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSubmissionStatus(alert.clipId, 'submitted')}
+                      className="underline font-semibold hover:opacity-80 cursor-pointer"
+                    >
+                      {isAr ? 'تم التسليم' : 'Mark sent'}
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Main Two-Column Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Reels Review & Lifecycle Queue */}
@@ -755,6 +897,14 @@ export function DashboardView({
                       <Film className="w-3.5 h-3.5" aria-hidden="true" />
                     )}
                     {isAr ? 'إنتاج الكل (.zip)' : 'Batch Render (.zip)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBatchPublishOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 hover:opacity-90 font-semibold cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                    {isAr ? 'نشر الكل' : 'Batch Publish'}
                   </button>
                   <button
                     type="button"
@@ -969,6 +1119,14 @@ export function DashboardView({
                           {clip.sourceTitle} · {clip.timeRange}
                           {clip.comments > 0 ? ` · ${clip.comments} comments` : ''}
                         </div>
+                        {decisionByClip[clip.id] && (
+                          <div className="pt-0.5">
+                            <AiDecisionBadge verdict={decisionByClip[clip.id]} isAr={isAr} compact />
+                          </div>
+                        )}
+                        {clip.autoTags && (
+                          <ClipAutoTagBadges autoTags={clip.autoTags} isAr={isAr} compact />
+                        )}
                       </div>
                       </div>
 
@@ -998,6 +1156,38 @@ export function DashboardView({
                         </button>
                         <button
                           type="button"
+                          onClick={() => void handleScoreClip(clip)}
+                          disabled={scoringClipId === clip.id}
+                          aria-label={`AI score ${clip.hook}`}
+                          title={isAr ? 'تقييم الهوك والحياد بالذكاء الاصطناعي' : 'Score hook & neutrality with Decision AI'}
+                          className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          {scoringClipId === clip.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Gauge className="w-3.5 h-3.5 text-[#E8590C]" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleAutoTagClip(clip)}
+                          disabled={taggingClipId === clip.id}
+                          aria-label={`Auto-tag ${clip.hook}`}
+                          title={
+                            isAr
+                              ? 'وسم تلقائي للنص (حملة، منصات، شارات امتثال)'
+                              : 'Auto-tag transcript (campaign tags, platforms & compliance badges)'
+                          }
+                          className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          {taggingClipId === clip.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Tag className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => onEditClip(clip)}
                           aria-label={`Edit ${clip.hook}`}
                           className="p-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
@@ -1014,6 +1204,49 @@ export function DashboardView({
                         </button>
                       </div>
                     </div>
+
+                    {/* Live Per-Platform Publish Status Badges */}
+                    {clip.publishStatus && Object.keys(clip.publishStatus).length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                        {(['instagram', 'tiktok', 'youtube'] as const).map((p) => {
+                          const rec = clip.publishStatus?.[p];
+                          if (!rec) return null;
+                          const label = p === 'instagram' ? 'IG' : p === 'tiktok' ? 'TT' : 'YT';
+                          const tone =
+                            rec.state === 'published'
+                              ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                              : rec.state === 'error'
+                                ? 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                                : 'border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300';
+                          const stateWord =
+                            rec.state === 'published'
+                              ? 'live'
+                              : rec.state === 'sent_to_inbox'
+                                ? 'draft'
+                                : rec.state;
+                          return rec.permalink && isSafeHttpUrl(rec.permalink) ? (
+                            <a
+                              key={p}
+                              href={rec.permalink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-semibold hover:underline ${tone}`}
+                            >
+                              {label}: {stateWord}
+                              <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          ) : (
+                            <span
+                              key={p}
+                              title={rec.message}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-semibold ${tone}`}
+                            >
+                              {label}: {stateWord}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {/* Content Rewards Campaign Payout & 30m Timer Row */}
                     {clip.status === 'published' && (clip.campaignName || clip.cpmUsd || clip.submissionDeadlineAt) && (
@@ -1126,6 +1359,16 @@ export function DashboardView({
                           {copy.reject}
                         </button>
                       )}
+
+                      <button
+                        type="button"
+                        onClick={() => setQuickShareClip(clip)}
+                        aria-label={`Quick share ${clip.hook} to TikTok, Instagram, or YouTube`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold text-neutral-800 dark:text-neutral-100 border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800 cursor-pointer"
+                      >
+                        <Share2 className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+                        {copy.quickShare}
+                      </button>
 
                       <button
                         type="button"
@@ -1537,15 +1780,24 @@ export function DashboardView({
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 job.json
               </button>
+              <button
+                type="button"
+                onClick={() => setQuickShareClip(previewClip)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] text-white text-xs font-semibold ms-auto cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                {copy.quickShare}
+              </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Direct Publish to Instagram / TikTok Modal */}
+      {/* Direct Publish to Instagram / TikTok / YouTube Modal */}
       {directPublishClip && (
         <PublishClipModal
           clip={directPublishClip}
+          source={sources?.find((s) => s.id === directPublishClip.sourceId) ?? null}
           isAr={isAr}
           bannedWords={bannedWords}
           neutralReplacements={neutralReplacements}
@@ -1559,8 +1811,36 @@ export function DashboardView({
               permalink,
               startTimer: true,
             });
-            setDirectPublishClip(null);
           }}
+          onUpdatePublishStatus={onUpdateClipPublishStatus}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Batch Publish Queue Modal */}
+      {batchPublishOpen && selectedIds.size > 0 && (
+        <BatchPublishModal
+          clips={clips.filter((c) => selectedIds.has(c.id))}
+          isAr={isAr}
+          onClose={() => setBatchPublishOpen(false)}
+          onPublished={(clipId, permalink) => {
+            onUpdateClipStatus(clipId, 'published', {
+              permalink,
+              startTimer: true,
+            });
+          }}
+          onUpdatePublishStatus={onUpdateClipPublishStatus}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Quick Share Sheet for TikTok, Instagram, and YouTube */}
+      {quickShareClip && (
+        <QuickShareModal
+          clip={quickShareClip}
+          isAr={isAr}
+          socialLinks={socialLinks}
+          onClose={() => setQuickShareClip(null)}
           onNotify={onNotify}
         />
       )}

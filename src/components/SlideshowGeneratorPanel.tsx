@@ -5,7 +5,10 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
+  FileText,
   Film,
+  Image as ImageIcon,
   Info,
   Loader2,
   Pause,
@@ -13,10 +16,17 @@ import {
   Plus,
   Sparkles,
   Trash2,
+  Upload,
+  Video,
 } from 'lucide-react';
 import type { CustomTopic, SourceItem, ThemePreference, UiLanguage } from '../types/clipflow';
 import { isQuotaOrUnavailableError } from '../utils/offlineFallback';
 import {
+  buildReferenceProxyUrl,
+  partitionReferenceMaterials,
+} from '../utils/referenceMaterials';
+import {
+  buildMediaFirstSlideshowDeck,
   buildOfflineSlideshowDeck,
   getSlideshowTotalDurationSec,
   normalizeSlideshowDeck,
@@ -65,16 +75,42 @@ export function SlideshowGeneratorPanel({
     [source, campaignTopics, language, winningTheme]
   );
 
-  const [deck, setDeck] = useState<SlideshowDeck>(() =>
-    buildOfflineSlideshowDeck({
+  const sourceRefs = useMemo(
+    () => partitionReferenceMaterials(source?.campaignRules?.referenceMaterials),
+    [source]
+  );
+  const [localPhotos, setLocalPhotos] = useState<Array<{ url: string; title: string }>>([]);
+  const allSlideshowImages = useMemo(
+    () => [...localPhotos, ...sourceRefs.directImages],
+    [localPhotos, sourceRefs.directImages]
+  );
+  const hasCampaignMedia =
+    allSlideshowImages.length > 0 || sourceRefs.directVideos.length > 0;
+  const [preferAiWithMedia, setPreferAiWithMedia] = useState(false);
+
+  const [deck, setDeck] = useState<SlideshowDeck>(() => {
+    const initialRefs = partitionReferenceMaterials(source?.campaignRules?.referenceMaterials);
+    if (initialRefs.directImages.length > 0 || initialRefs.directVideos.length > 0) {
+      return buildMediaFirstSlideshowDeck({
+        source,
+        campaignTopics,
+        topicFocus: winningTheme,
+        language: uiLanguage === 'ar' ? 'ar' : uiLanguage === 'en' ? 'en' : 'both',
+        slideCount: 5,
+        themeId: 'midnight',
+        images: initialRefs.directImages,
+        videos: initialRefs.videos,
+      });
+    }
+    return buildOfflineSlideshowDeck({
       source,
       campaignTopics,
       topicFocus: winningTheme,
       language: uiLanguage === 'ar' ? 'ar' : uiLanguage === 'en' ? 'en' : 'both',
       slideCount: 5,
       themeId: 'midnight',
-    })
-  );
+    });
+  });
   const [activeIndex, setActiveIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -83,30 +119,281 @@ export function SlideshowGeneratorPanel({
   const [webmProgress, setWebmProgress] = useState(0);
   const [lastSourceId, setLastSourceId] = useState<string>(source?.id ?? '');
 
+  const [selectedRefImageUrl, setSelectedRefImageUrl] = useState<string | null>(null);
+  const [bgImageEl, setBgImageEl] = useState<HTMLImageElement | null>(null);
+  const [bgImagesByUrl, setBgImagesByUrl] = useState<Record<string, HTMLImageElement>>({});
+  const [manualBgOverride, setManualBgOverride] = useState<'auto' | 'single' | 'none'>('auto');
+  const [bgImageLoading, setBgImageLoading] = useState(false);
+  const [bgDim, setBgDim] = useState(0.55);
+
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const localPhotosInputRef = useRef<HTMLInputElement>(null);
+  const localPhotoUrlsRef = useRef<string[]>([]);
+  const bgObjectUrlRef = useRef<string | null>(null);
+  const multiBgObjectUrlsRef = useRef<string[]>([]);
+  const bgFetchTokenRef = useRef(0);
+  const manualBgChoiceRef = useRef(false);
+
+  async function loadSlideshowBgImage(url: string, options: { silent?: boolean; manual?: boolean } = {}) {
+    const { silent = false, manual = false } = options;
+    if (manual) {
+      manualBgChoiceRef.current = true;
+      setManualBgOverride('single');
+    }
+    const localLoaded = bgImagesByUrl[url];
+    if (localLoaded && url.startsWith('blob:')) {
+      setBgImageEl(localLoaded);
+      setSelectedRefImageUrl(url);
+      return;
+    }
+    const token = ++bgFetchTokenRef.current;
+    setBgImageLoading(true);
+    try {
+      const response = await fetch(buildReferenceProxyUrl(url));
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      if (bgFetchTokenRef.current !== token) return;
+      const objectUrl = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        if (bgFetchTokenRef.current !== token) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        if (bgObjectUrlRef.current) URL.revokeObjectURL(bgObjectUrlRef.current);
+        bgObjectUrlRef.current = objectUrl;
+        setBgImageEl(img);
+        setSelectedRefImageUrl(url);
+        setBgImageLoading(false);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        if (bgFetchTokenRef.current !== token) return;
+        setBgImageLoading(false);
+        if (!silent) {
+          onNotify(
+            isAr ? 'تعذر تحميل صورة الحملة.' : 'Could not load campaign image for slideshow.',
+            'error'
+          );
+        }
+      };
+      img.src = objectUrl;
+    } catch {
+      if (bgFetchTokenRef.current !== token) return;
+      setBgImageLoading(false);
+      if (!silent) {
+        onNotify(
+          isAr ? 'تعذر جلب صورة الحملة (قد تكون محمية).' : 'Could not fetch campaign image (host may block hotlinking).',
+          'error'
+        );
+      }
+    }
+  }
+
+  function handleLocalPhotosUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith('image/')).slice(0, 8);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    void (async () => {
+      const addedEntries: Array<{ url: string; title: string }> = [];
+      const addedImages: Record<string, HTMLImageElement> = {};
+      for (const file of files) {
+        const objUrl = URL.createObjectURL(file);
+        const img = await new Promise<HTMLImageElement | null>((resolve) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => resolve(null);
+          el.src = objUrl;
+        });
+        if (!img) {
+          URL.revokeObjectURL(objUrl);
+          continue;
+        }
+        localPhotoUrlsRef.current.push(objUrl);
+        addedEntries.push({ url: objUrl, title: file.name.replace(/\.[^.]+$/, '') });
+        addedImages[objUrl] = img;
+      }
+
+      if (addedEntries.length === 0) {
+        onNotify(
+          isAr ? 'تعذر قراءة الصور المختارة.' : 'Could not load the selected image files.',
+          'error'
+        );
+        return;
+      }
+
+      const mergedImages = [...addedEntries, ...allSlideshowImages];
+      setLocalPhotos((prev) => [...addedEntries, ...prev]);
+      setBgImagesByUrl((prev) => ({ ...prev, ...addedImages }));
+      setManualBgOverride('auto');
+      manualBgChoiceRef.current = false;
+      setPreferAiWithMedia(false);
+      setSelectedRefImageUrl(addedEntries[0].url);
+      setBgImageEl(addedImages[addedEntries[0].url]);
+      setDeck(
+        buildMediaFirstSlideshowDeck({
+          source,
+          campaignTopics,
+          topicFocus: winningTheme,
+          language,
+          slideCount: Math.max(slideCount, Math.min(7, addedEntries.length)),
+          themeId,
+          images: mergedImages,
+          videos: sourceRefs.videos,
+        })
+      );
+      setActiveIndex(0);
+      onNotify(
+        isAr
+          ? `تمت إضافة ${addedEntries.length} صور وبناء السلايدشو منها بدون ذكاء اصطناعي.`
+          : `Added ${addedEntries.length} photo(s) and built your slideshow without AI.`,
+        'success'
+      );
+    })();
+  }
+
+  function clearSlideshowBgImage() {
+    manualBgChoiceRef.current = true;
+    setManualBgOverride('none');
+    bgFetchTokenRef.current += 1;
+    setBgImageLoading(false);
+    setSelectedRefImageUrl(null);
+    setBgImageEl(null);
+    if (bgObjectUrlRef.current) {
+      URL.revokeObjectURL(bgObjectUrlRef.current);
+      bgObjectUrlRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      bgFetchTokenRef.current += 1;
+      if (bgObjectUrlRef.current) {
+        URL.revokeObjectURL(bgObjectUrlRef.current);
+        bgObjectUrlRef.current = null;
+      }
+      multiBgObjectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      multiBgObjectUrlsRef.current = [];
+      localPhotoUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      localPhotoUrlsRef.current = [];
+    };
+  }, []);
 
   // Automatically rebuild slideshow when the linked Debate/Campaign source changes
   useEffect(() => {
     const nextId = source?.id ?? '';
     if (nextId === lastSourceId) return;
     setLastSourceId(nextId);
-    const nextDeck = buildOfflineSlideshowDeck({
-      source,
-      campaignTopics,
-      topicFocus: winningTheme,
-      language,
-      slideCount,
-      themeId,
-    });
+    manualBgChoiceRef.current = false;
+    setManualBgOverride('auto');
+    setPreferAiWithMedia(false);
+    setSelectedRefImageUrl(null);
+    setBgImageEl(null);
+    const nextRefs = partitionReferenceMaterials(source?.campaignRules?.referenceMaterials);
+    const nextDeck =
+      nextRefs.directImages.length > 0 || nextRefs.directVideos.length > 0
+        ? buildMediaFirstSlideshowDeck({
+            source,
+            campaignTopics,
+            topicFocus: winningTheme,
+            language,
+            slideCount,
+            themeId,
+            images: nextRefs.directImages,
+            videos: nextRefs.videos,
+          })
+        : buildOfflineSlideshowDeck({
+            source,
+            campaignTopics,
+            topicFocus: winningTheme,
+            language,
+            slideCount,
+            themeId,
+          });
     setDeck(nextDeck);
     setActiveIndex(0);
     setIsPlaying(false);
   }, [source, lastSourceId, campaignTopics, winningTheme, language, slideCount, themeId]);
 
+  // Preload up to 6 campaign reference images via CORS-safe proxy so each slide uses real campaign media
+  useEffect(() => {
+    const imgsToLoad = sourceRefs.directImages.slice(0, 6);
+    if (imgsToLoad.length === 0) {
+      setBgImagesByUrl((prev) => {
+        const localOnly: Record<string, HTMLImageElement> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (k.startsWith('blob:')) localOnly[k] = v;
+        }
+        return localOnly;
+      });
+      return;
+    }
+
+    let cancelled = false;
+    const loadedUrls: string[] = [];
+    const nextMap: Record<string, HTMLImageElement> = {};
+    setBgImageLoading(true);
+
+    void Promise.all(
+      imgsToLoad.map(async (item) => {
+        try {
+          const resp = await fetch(buildReferenceProxyUrl(item.url));
+          if (!resp.ok) return;
+          const blob = await resp.blob();
+          if (cancelled) return;
+          const objUrl = URL.createObjectURL(blob);
+          loadedUrls.push(objUrl);
+          await new Promise<void>((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              if (!cancelled) {
+                nextMap[item.url] = img;
+              }
+              resolve();
+            };
+            img.onerror = () => resolve();
+            img.src = objUrl;
+          });
+        } catch {
+          // ignore individual hotlink/network failures
+        }
+      })
+    ).then(() => {
+      if (cancelled) {
+        loadedUrls.forEach((u) => URL.revokeObjectURL(u));
+        return;
+      }
+      multiBgObjectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      multiBgObjectUrlsRef.current = loadedUrls;
+      setBgImagesByUrl((prev) => ({ ...prev, ...nextMap }));
+      setBgImageLoading(false);
+      if (!manualBgChoiceRef.current) {
+        const firstLoaded = imgsToLoad.find((it) => Boolean(nextMap[it.url]));
+        if (firstLoaded) {
+          setSelectedRefImageUrl(firstLoaded.url);
+          setBgImageEl(nextMap[firstLoaded.url]);
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [source?.id, sourceRefs.directImages]);
+
   const safeIndex = Math.min(activeIndex, Math.max(0, deck.slides.length - 1));
   const activeSlide = deck.slides[safeIndex] ?? deck.slides[0];
   const activeTheme = SLIDESHOW_THEMES[deck.themeId] ?? SLIDESHOW_THEMES.midnight;
   const totalDurationSec = useMemo(() => getSlideshowTotalDurationSec(deck.slides), [deck.slides]);
+  const exportFallbackBg = manualBgOverride === 'none' ? null : bgImageEl;
+  const exportBgImagesMap = manualBgOverride === 'auto' ? bgImagesByUrl : undefined;
+  const activeSlideBgImage =
+    manualBgOverride === 'none'
+      ? null
+      : manualBgOverride === 'single'
+        ? bgImageEl
+        : (activeSlide?.imageUrl && bgImagesByUrl[activeSlide.imageUrl]) || bgImageEl;
 
   // Draw active slide live on the 9:16 canvas preview
   useEffect(() => {
@@ -122,9 +409,12 @@ export function SlideshowGeneratorPanel({
       deck.title,
       activeTheme,
       canvas.width,
-      canvas.height
+      canvas.height,
+      1,
+      activeSlideBgImage,
+      bgDim
     );
-  }, [activeSlide, safeIndex, deck.slides.length, deck.title, activeTheme]);
+  }, [activeSlide, safeIndex, deck.slides.length, deck.title, activeTheme, activeSlideBgImage, bgDim]);
 
   // Auto-advance slideshow when playing
   useEffect(() => {
@@ -183,26 +473,78 @@ export function SlideshowGeneratorPanel({
     setActiveIndex(toIdx);
   }
 
-  async function handleGenerateSlideshow() {
+  async function handleGenerateSlideshow(forceAi = false) {
     setGenerating(true);
     setIsPlaying(false);
-    const offlineFallback = buildOfflineSlideshowDeck({
-      source,
-      campaignTopics,
-      topicFocus: winningTheme,
-      language,
-      slideCount,
-      themeId,
-    });
+
+    const useSourceMediaInsteadOfAi = hasCampaignMedia && !forceAi && !preferAiWithMedia;
+    if (useSourceMediaInsteadOfAi) {
+      setManualBgOverride('auto');
+      manualBgChoiceRef.current = false;
+      const mediaDeck = buildMediaFirstSlideshowDeck({
+        source,
+        campaignTopics,
+        topicFocus: winningTheme,
+        language,
+        slideCount,
+        themeId,
+        images: allSlideshowImages,
+        videos: sourceRefs.videos,
+      });
+      setDeck(mediaDeck);
+      setActiveIndex(0);
+      setGenerating(false);
+      const countSummary = [
+        allSlideshowImages.length > 0
+          ? `${allSlideshowImages.length} ${isAr ? 'صور' : allSlideshowImages.length === 1 ? 'photo' : 'photos'}`
+          : '',
+        sourceRefs.directVideos.length > 0
+          ? `${sourceRefs.directVideos.length} ${isAr ? 'فيديو' : sourceRefs.directVideos.length === 1 ? 'video' : 'videos'}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' + ');
+      onNotify(
+        isAr
+          ? `تم بناء السلايدشو مباشرة من ${countSummary} بدون ذكاء اصطناعي.`
+          : `Built ${mediaDeck.slides.length}-slide deck directly from ${countSummary} (no AI used).`,
+        'success'
+      );
+      return;
+    }
+
+    const offlineFallback = hasCampaignMedia
+      ? buildMediaFirstSlideshowDeck({
+          source,
+          campaignTopics,
+          topicFocus: winningTheme,
+          language,
+          slideCount,
+          themeId,
+          images: allSlideshowImages,
+          videos: sourceRefs.videos,
+        })
+      : buildOfflineSlideshowDeck({
+          source,
+          campaignTopics,
+          topicFocus: winningTheme,
+          language,
+          slideCount,
+          themeId,
+        });
 
     try {
+      const refTitles = (source?.campaignRules?.referenceMaterials ?? [])
+        .slice(0, 4)
+        .map((r) => `${r.kind}: ${r.title}`)
+        .join('; ');
       const response = await fetch('/api/generate-slideshow', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sourceTitle: source?.title ?? subject.headline,
           category: subject.category,
-          subjectSummary: `${subject.summary}\nKey points: ${subject.keyPoints.join('; ')}`,
+          subjectSummary: `${subject.summary}\nKey points: ${subject.keyPoints.join('; ')}${refTitles ? `\nCampaign references: ${refTitles}` : ''}`,
           topicLabel: subject.linkedTopicLabel,
           language,
           slideCount,
@@ -239,12 +581,24 @@ export function SlideshowGeneratorPanel({
       }
 
       const normalized = normalizeSlideshowDeck(payload, offlineFallback);
-      setDeck(normalized);
+      // Keep real campaign/uploaded images attached to AI-rewritten slides when available
+      const withMedia =
+        allSlideshowImages.length > 0
+          ? {
+              ...normalized,
+              slides: normalized.slides.map((s, idx) => ({
+                ...s,
+                imageUrl:
+                  allSlideshowImages[idx % allSlideshowImages.length].url,
+              })),
+            }
+          : normalized;
+      setDeck(withMedia);
       setActiveIndex(0);
       onNotify(
         isAr
-          ? `تم توليد ${normalized.slides.length} شرائح بنجاح.`
-          : `Generated ${normalized.slides.length} neutral 9:16 slides.`,
+          ? `تم توليد ${withMedia.slides.length} شرائح بنجاح.`
+          : `Generated ${withMedia.slides.length} neutral 9:16 slides.`,
         'success'
       );
     } catch {
@@ -264,7 +618,15 @@ export function SlideshowGeneratorPanel({
   async function handleDownloadCurrentPng() {
     if (!activeSlide) return;
     try {
-      const png = await renderSlideToPngBlob(activeSlide, safeIndex, deck.slides.length, deck);
+      const png = await renderSlideToPngBlob(
+        activeSlide,
+        safeIndex,
+        deck.slides.length,
+        deck,
+        exportFallbackBg,
+        bgDim,
+        exportBgImagesMap
+      );
       downloadBlob(`clipflow-slide-${String(safeIndex + 1).padStart(2, '0')}.png`, png);
       onNotify(
         isAr ? `تم تحميل الشريحة ${safeIndex + 1} (PNG).` : `Downloaded slide ${safeIndex + 1} (1080×1920 PNG).`,
@@ -278,7 +640,7 @@ export function SlideshowGeneratorPanel({
   async function handleDownloadZip() {
     setExportingZip(true);
     try {
-      const name = await exportSlideshowZip(deck);
+      const name = await exportSlideshowZip(deck, exportFallbackBg, bgDim, exportBgImagesMap);
       onNotify(
         isAr
           ? `تم تحميل ${deck.slides.length} شرائح في ${name}`
@@ -297,7 +659,13 @@ export function SlideshowGeneratorPanel({
     setWebmProgress(0);
     setIsPlaying(false);
     try {
-      const blob = await renderSlideshowToWebmBlob(deck, (pct) => setWebmProgress(pct));
+      const blob = await renderSlideshowToWebmBlob(
+        deck,
+        (pct) => setWebmProgress(pct),
+        exportFallbackBg,
+        bgDim,
+        exportBgImagesMap
+      );
       downloadBlob(`clipflow-slideshow-${Date.now()}.webm`, blob);
       onNotify(
         isAr ? 'تم تصدير فيديو السلايدشو WebM.' : 'Exported 9:16 slideshow video (.webm).',
@@ -406,12 +774,14 @@ export function SlideshowGeneratorPanel({
               <button
                 type="button"
                 id="ss-generate-btn"
-                onClick={handleGenerateSlideshow}
+                onClick={() => void handleGenerateSlideshow(false)}
                 disabled={generating}
                 className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
               >
                 {generating ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : hasCampaignMedia && !preferAiWithMedia ? (
+                  <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
                 ) : (
                   <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
@@ -419,12 +789,44 @@ export function SlideshowGeneratorPanel({
                   ? isAr
                     ? 'جاري التوليد...'
                     : 'Generating...'
-                  : isAr
-                    ? 'توليد سلايدشو'
-                    : 'Generate Slideshow'}
+                  : hasCampaignMedia && !preferAiWithMedia
+                    ? isAr
+                      ? 'بناء من الصور'
+                      : 'Build from Media'
+                    : isAr
+                      ? 'توليد سلايدشو'
+                      : 'Generate Slideshow'}
               </button>
             </div>
           </div>
+
+          {hasCampaignMedia && (
+            <div className="rounded-lg border border-emerald-300/80 dark:border-emerald-800/70 bg-emerald-50/80 dark:bg-emerald-950/30 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-emerald-900 dark:text-emerald-200">
+                <ImageIcon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                {preferAiWithMedia
+                  ? isAr
+                    ? 'سيتم استخدام الذكاء الاصطناعي لكتابة الشرائح مع صور الحملة.'
+                    : 'Using AI text with your campaign media.'
+                  : isAr
+                    ? `استخدام ${allSlideshowImages.length} صور / ${sourceRefs.directVideos.length} فيديو بدلاً من الذكاء الاصطناعي`
+                    : `Using ${allSlideshowImages.length} photo(s) / ${sourceRefs.directVideos.length} video(s) instead of AI`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPreferAiWithMedia((v) => !v)}
+                className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 hover:underline cursor-pointer"
+              >
+                {preferAiWithMedia
+                  ? isAr
+                    ? 'استخدام الوسائط فقط'
+                    : 'Use media only'
+                  : isAr
+                    ? 'استخدام الذكاء الاصطناعي بدلاً منه'
+                    : 'Use AI instead'}
+              </button>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400">
@@ -450,6 +852,154 @@ export function SlideshowGeneratorPanel({
               </button>
             ))}
           </div>
+
+          <div className="pt-2.5 border-t border-[#E8590C]/20 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-neutral-700 dark:text-neutral-300">
+                <span className="inline-flex items-center gap-1.5">
+                  <ImageIcon className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+                  {isAr ? 'صور ومراجع السلايدشو' : 'Slideshow photos & campaign media'}
+                </span>
+                <div className="flex items-center gap-2">
+                  {bgImageLoading && (
+                    <span className="inline-flex items-center gap-1 text-[#C2410C] dark:text-[#FB923C]">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      {isAr ? 'جاري التحميل...' : 'Loading...'}
+                    </span>
+                  )}
+                  <input
+                    ref={localPhotosInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    onChange={handleLocalPhotosUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => localPhotosInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] hover:border-[#E8590C] text-[11px] font-semibold text-neutral-800 dark:text-neutral-100 cursor-pointer"
+                  >
+                    <Upload className="w-3 h-3" aria-hidden="true" />
+                    {isAr ? 'رفع صور' : 'Upload photos'}
+                  </button>
+                </div>
+              </div>
+
+              {allSlideshowImages.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={clearSlideshowBgImage}
+                    className={`px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
+                      manualBgOverride === 'none'
+                        ? 'border-[#E8590C] bg-white dark:bg-[#15171A] text-neutral-900 dark:text-white'
+                        : 'border-neutral-200 dark:border-neutral-700 bg-white/60 dark:bg-[#0D0E10]/60 text-neutral-600 dark:text-neutral-400'
+                    }`}
+                  >
+                    {isAr ? 'بدون صورة' : 'None'}
+                  </button>
+                  {allSlideshowImages.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        manualBgChoiceRef.current = false;
+                        setManualBgOverride('auto');
+                      }}
+                      className={`px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
+                        manualBgOverride === 'auto'
+                          ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                          : 'border-neutral-200 dark:border-neutral-700 bg-white/60 dark:bg-[#0D0E10]/60 text-neutral-600 dark:text-neutral-400'
+                      }`}
+                    >
+                      {isAr ? 'تبديل تلقائي' : 'Auto per slide'}
+                    </button>
+                  )}
+                  {allSlideshowImages.slice(0, 8).map((item) => {
+                    const active = manualBgOverride === 'single' && selectedRefImageUrl === item.url;
+                    const thumbSrc = item.url.startsWith('blob:')
+                      ? item.url
+                      : buildReferenceProxyUrl(item.url);
+                    return (
+                      <button
+                        key={item.url}
+                        type="button"
+                        onClick={() => void loadSlideshowBgImage(item.url, { manual: true })}
+                        title={item.title}
+                        className={`inline-flex items-center gap-1.5 p-1 pe-2 rounded-md border text-[11px] font-medium max-w-[165px] cursor-pointer transition-colors ${
+                          active
+                            ? 'border-[#E8590C] bg-white dark:bg-[#15171A] text-[#C2410C] dark:text-[#FB923C]'
+                            : 'border-neutral-200 dark:border-neutral-700 bg-white/60 dark:bg-[#0D0E10]/60 text-neutral-600 dark:text-neutral-400 hover:border-neutral-400'
+                        }`}
+                      >
+                        <img
+                          src={thumbSrc}
+                          alt={item.title}
+                          className="w-5 h-5 rounded object-cover shrink-0 bg-neutral-200 dark:bg-neutral-800"
+                          onError={(ev) => {
+                            (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                          }}
+                        />
+                        <span dir="auto" className="bidi-text truncate">
+                          {item.title}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(bgImageEl || Object.keys(bgImagesByUrl).length > 0) && manualBgOverride !== 'none' && (
+                <div className="flex items-center gap-2 text-[11px] text-neutral-600 dark:text-neutral-400">
+                  <span dir="ltr" className="font-mono shrink-0">
+                    {isAr ? 'تعتيم' : 'Dim'} {Math.round(bgDim * 100)}%
+                  </span>
+                  <input
+                    type="range"
+                    min={0.25}
+                    max={0.8}
+                    step={0.05}
+                    value={bgDim}
+                    onChange={(e) => setBgDim(Number(e.target.value))}
+                    className="flex-1 max-w-[200px] accent-[#E8590C]"
+                  />
+                </div>
+              )}
+
+              {(sourceRefs.docs.length > 0 || sourceRefs.videos.length > 0) && (
+                <div className="flex flex-wrap gap-1.5">
+                  {sourceRefs.videos.slice(0, 2).map((item) => (
+                    <a
+                      key={item.url}
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-200 dark:border-neutral-700 bg-white/80 dark:bg-[#15171A] text-[10px] text-neutral-600 dark:text-neutral-400 hover:text-[#E8590C] max-w-[175px]"
+                    >
+                      <Video className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span dir="auto" className="bidi-text truncate">
+                        {item.title}
+                      </span>
+                      <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-70" aria-hidden="true" />
+                    </a>
+                  ))}
+                  {sourceRefs.docs.slice(0, 2).map((item) => (
+                    <a
+                      key={item.url}
+                      href={item.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-neutral-200 dark:border-neutral-700 bg-white/80 dark:bg-[#15171A] text-[10px] text-neutral-600 dark:text-neutral-400 hover:text-[#E8590C] max-w-[175px]"
+                    >
+                      <FileText className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span dir="auto" className="bidi-text truncate">
+                        {item.title}
+                      </span>
+                      <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-70" aria-hidden="true" />
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
         </div>
 
         {/* Slide strip selector */}

@@ -25,20 +25,60 @@ import type {
   SourceItem,
 } from '../types/clipflow';
 import { deriveCampaignTopicsFromSource } from '../utils/campaignTopics';
+import { evaluateClipAgainstCampaignRules } from '../utils/campaign';
 import {
   applyNeutralReplacements,
+  checkDuplicateHook,
   checkNeutrality,
+  chunkCaptions,
   computeAutoLayoutNodes,
   exportN8nWorkflow,
   exportWindmillFlow,
+  getSubmissionCountdown,
   pickNextPermittedSource,
   validateHook,
 } from '../utils/clipflow';
+import { buildQuickSharePayload } from '../utils/fastLinks';
 import { inferTopicFromText } from '../utils/offlineFallback';
 import { buildClipFromPipelineRun } from '../utils/postPack';
 import { computeWinningTopicForWindow } from '../utils/topicAutomation';
+import { isDirectVideoUrl } from '../utils/videoLinks';
+import { buildDefaultScriptFromClip } from '../utils/videoRenderer';
 import type { CopyBundle } from '../utils/i18n';
 import { downloadJson } from '../utils/storage';
+import type { AiDecisionVerdict } from '../utils/aiHelpers';
+import {
+  applyCampaignAutoFixes,
+  evaluateAutoApproval,
+  pickBestOpenSlotPerPlatform,
+  resolveAutomationConfig,
+} from '../utils/automationHelpers';
+import { partitionReferenceMaterials } from '../utils/referenceMaterials';
+import { mergeAutoTagsIntoHashtags } from '../utils/autoTagHelpers';
+import type { ClipAutoTagResult } from '../types/clipflow';
+import { ClipAutoTagBadges } from './ClipAutoTagBadges';
+import { PipelineAutomationBar } from './PipelineAutomationBar';
+
+function getBlockedSubtitle(kind: PipelineNode['kind']): string {
+  switch (kind) {
+    case 'sources':
+      return 'Blocked — no permitted source';
+    case 'hook':
+      return 'Blocked — hook rules failed';
+    case 'duplicate_check':
+      return 'Blocked — duplicate hook';
+    case 'neutrality':
+      return 'Blocked — banned word';
+    case 'campaign_check':
+      return 'Blocked — campaign rule failed';
+    case 'approval_gate':
+      return 'Paused — awaiting review';
+    case 'error_handler':
+      return 'Alert — check failure details';
+    default:
+      return 'Blocked';
+  }
+}
 
 interface PipelineViewProps {
   nodes: PipelineNode[];
@@ -54,8 +94,11 @@ interface PipelineViewProps {
   onAddCampaignTopics?: (topics: CustomTopic[]) => void;
   onApplyWinningTheme: (theme: ClipFlowSettings['theme']) => void;
   onCreateClipFromRun?: (clip: ClipItem) => void;
+  onUpdateClipAutoTags?: (clipId: string, autoTags: ClipAutoTagResult) => void;
   onOpenDashboard?: () => void;
   onOpenTopicAutomation?: () => void;
+  onUpdateSettings?: (settings: ClipFlowSettings) => void;
+  onOpenSettings?: () => void;
   onMarkRunComplete: () => void;
 }
 
@@ -76,8 +119,11 @@ export function PipelineView({
   onAddCampaignTopics,
   onApplyWinningTheme,
   onCreateClipFromRun,
+  onUpdateClipAutoTags,
   onOpenDashboard,
   onOpenTopicAutomation,
+  onUpdateSettings,
+  onOpenSettings,
   onMarkRunComplete,
 }: PipelineViewProps) {
   const isAr = settings.uiLanguage === 'ar';
@@ -112,9 +158,11 @@ export function PipelineView({
 
   const hookNode = nodes.find((n) => n.kind === 'hook');
   const neutralityNode = nodes.find((n) => n.kind === 'neutrality');
+  const duplicateNode = nodes.find((n) => n.kind === 'duplicate_check');
   const activeHook = String(hookNode?.config.sample_hook ?? clips[0]?.hook ?? '');
   const activeHookMaxChars = Number(hookNode?.config.max_chars ?? 80) || 80;
   const activeCaption = String(neutralityNode?.config.sample_caption ?? clips[0]?.caption ?? '');
+  const permittedSource = useMemo(() => pickNextPermittedSource(sources), [sources]);
 
   const liveNeutrality = useMemo(
     () => checkNeutrality(activeHook, activeCaption, settings.bannedWords, settings.neutralReplacements),
@@ -125,6 +173,61 @@ export function PipelineView({
     () => validateHook(activeHook, settings.bannedWords, activeHookMaxChars, settings.neutralReplacements),
     [activeHook, settings.bannedWords, activeHookMaxChars, settings.neutralReplacements]
   );
+
+  const liveDuplicateCheck = useMemo(() => {
+    const threshold = Number(duplicateNode?.config.similarity_threshold ?? 0.8);
+    const ignoreRejected = duplicateNode?.config.ignore_rejected !== false;
+    return checkDuplicateHook(activeHook, clips, threshold, ignoreRejected);
+  }, [activeHook, clips, duplicateNode]);
+
+  const liveCampaignChecks = useMemo(() => {
+    if (!permittedSource?.campaignRules) return null;
+    const durationSec = Math.min(40, Math.max(15, clips[0]?.durationSec ?? 34));
+    return evaluateClipAgainstCampaignRules(
+      { hook: activeHook, caption: activeCaption, durationSec },
+      permittedSource.campaignRules,
+      settings.bannedWords,
+      settings.neutralReplacements
+    );
+  }, [permittedSource, activeHook, activeCaption, clips, settings.bannedWords, settings.neutralReplacements]);
+
+  const liveQueueStats = useMemo(() => {
+    const reviewCount = clips.filter((c) => c.status === 'review').length;
+    const scheduledCount = clips.filter((c) => c.status === 'scheduled').length;
+    const publishedCampaignPending = clips.filter(
+      (c) =>
+        c.status === 'published' &&
+        Boolean(c.campaignName) &&
+        (c.submissionStatus ?? 'not_submitted') === 'not_submitted'
+    );
+    const expiredPending = publishedCampaignPending.filter(
+      (c) => getSubmissionCountdown(c.submissionDeadlineAt).expired
+    );
+    const urgentPending = publishedCampaignPending.filter((c) => {
+      const cd = getSubmissionCountdown(c.submissionDeadlineAt);
+      return cd.active && !cd.expired && cd.secondsLeft <= 600;
+    });
+    return {
+      reviewCount,
+      scheduledCount,
+      pendingSubmissionCount: publishedCampaignPending.length,
+      expiredSubmissionCount: expiredPending.length,
+      urgentSubmissionCount: urgentPending.length,
+    };
+  }, [clips]);
+
+  const liveCrossPublish = useMemo(() => {
+    const sample = {
+      hook: activeHook,
+      caption: activeCaption,
+      hashtags: clips[0]?.hashtags ?? ['#debate'],
+      permalink: clips[0]?.permalink,
+    };
+    return {
+      tiktok: buildQuickSharePayload(sample, 'tiktok'),
+      youtube: buildQuickSharePayload(sample, 'youtube'),
+    };
+  }, [activeHook, activeCaption, clips]);
 
   const canvasBounds = useMemo(() => {
     const maxX = Math.max(960, ...nodes.map((n) => n.x + NODE_WIDTH + 28));
@@ -211,11 +314,150 @@ export function PipelineView({
     setCreatedClipInfo(null);
 
     const sequence = [...nodes].sort((a, b) => a.order - b.order);
-    const permittedSource = pickNextPermittedSource(sources);
-    const neutrality = checkNeutrality(activeHook, activeCaption, settings.bannedWords, settings.neutralReplacements);
-    const hookValidation = validateHook(activeHook, settings.bannedWords, activeHookMaxChars, settings.neutralReplacements);
+    const nextSource = pickNextPermittedSource(sources);
+    const autoCfg = resolveAutomationConfig(settings);
+
+    // Optional Auto-Fix: apply neutral replacements + append missing campaign required hashtags
+    const autoFixed = autoCfg.autoFixNeutralityAndTags
+      ? applyCampaignAutoFixes({
+          hook: activeHook,
+          caption: activeCaption,
+          requiredHashtags: nextSource?.campaignRules?.requiredHashtags,
+          neutralReplacements: settings.neutralReplacements,
+        })
+      : { hook: activeHook, caption: activeCaption, replacedTerms: [], addedHashtags: [] };
+    const effectiveHook = autoFixed.hook;
+    const effectiveCaption = autoFixed.caption;
+
+    if (autoFixed.replacedTerms.length > 0 || autoFixed.addedHashtags.length > 0) {
+      const notes: string[] = [];
+      if (autoFixed.replacedTerms.length > 0) {
+        notes.push(`replaced ${autoFixed.replacedTerms.join(', ')}`);
+      }
+      if (autoFixed.addedHashtags.length > 0) {
+        notes.push(`added ${autoFixed.addedHashtags.join(' ')}`);
+      }
+      onAppendLog({
+        nodeTitle: 'Auto-Fix',
+        level: 'info',
+        message: `Applied auto-fixes: ${notes.join(' · ')}.`,
+      });
+    }
+
+    const neutrality = checkNeutrality(
+      effectiveHook,
+      effectiveCaption,
+      settings.bannedWords,
+      settings.neutralReplacements
+    );
+    const hookValidation = validateHook(
+      effectiveHook,
+      settings.bannedWords,
+      activeHookMaxChars,
+      settings.neutralReplacements
+    );
     const winner = computeWinningTopicForWindow(clips, settings.topicWindowDays);
+    const errorHandlerNode = sequence.find((n) => n.kind === 'error_handler');
     let generatedClip: ClipItem | null = null;
+    let detectedTopic = settings.theme === 'any' ? 'cosmos' : settings.theme;
+    let campaignHardFail = false;
+    let liveTranscript: string | null = null;
+    let decisionVerdict: AiDecisionVerdict | null = null;
+    let sampleTranscript =
+      clips.find((c) => c.sourceId === nextSource?.id)?.transcriptSnippet ??
+      clips[0]?.transcriptSnippet ??
+      `${effectiveHook} ${effectiveCaption}`;
+
+    // Fire-and-forget async helpers kicked off at run start so they resolve smoothly during animation
+    const parts = partitionReferenceMaterials(nextSource?.campaignRules?.referenceMaterials);
+    const directMediaUrl =
+      (nextSource?.url && isDirectVideoUrl(nextSource.url) ? nextSource.url : null) ??
+      parts.directVideos[0]?.url ??
+      null;
+
+    const transcribePromise: Promise<string | null> =
+      autoCfg.autoTranscribeSource && directMediaUrl && directMediaUrl.startsWith('https://')
+        ? fetch('/api/ai/transcribe-url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url: directMediaUrl,
+              language:
+                settings.uiLanguage === 'ar'
+                  ? 'ar'
+                  : settings.uiLanguage === 'en'
+                    ? 'en'
+                    : 'auto',
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d: { transcript?: string } | null) =>
+              d?.transcript ? String(d.transcript).trim() : null
+            )
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    const decisionPromise: Promise<AiDecisionVerdict | null> =
+      autoCfg.autoScoreDecision && nextSource
+        ? fetch('/api/ai/decide', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: nextSource.campaignRules ? 'campaign' : 'clip',
+              title: nextSource.title,
+              hook: effectiveHook,
+              caption: effectiveCaption,
+              license: nextSource.license,
+              rulesSummary: nextSource.campaignRules?.rulesSummary ?? '',
+              url: nextSource.url,
+              hasVideo: Boolean(directMediaUrl),
+              hasImages: parts.directImages.length > 0,
+              permissionFlag: nextSource.permission,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d: { verdict?: AiDecisionVerdict } | null) => d?.verdict ?? null)
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    let autoTagResult: ClipAutoTagResult | null = null;
+
+    transcribePromise.then((t) => {
+      if (t) {
+        liveTranscript = t;
+        sampleTranscript = t;
+      }
+    });
+    decisionPromise.then((v) => {
+      if (v) decisionVerdict = v;
+    });
+
+    const autoTagPromise: Promise<ClipAutoTagResult | null> =
+      autoCfg.autoFixNeutralityAndTags && nextSource
+        ? transcribePromise
+            .then((maybeLive) =>
+              fetch('/api/ai/auto-tag', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  transcript: maybeLive || sampleTranscript,
+                  hook: effectiveHook,
+                  caption: effectiveCaption,
+                  campaignName: nextSource.campaignRules?.title ?? '',
+                  rulesSummary: nextSource.campaignRules?.rulesSummary ?? '',
+                  requiredHashtags: nextSource.campaignRules?.requiredHashtags ?? [],
+                  bannedWords: settings.bannedWords,
+                }),
+              })
+            )
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d: { autoTags?: ClipAutoTagResult } | null) => d?.autoTags ?? null)
+            .catch(() => null)
+        : Promise.resolve(null);
+
+    autoTagPromise.then((tags) => {
+      if (tags) autoTagResult = tags;
+    });
 
     let working: PipelineNode[] = sequence.map((n) => ({
       ...n,
@@ -224,7 +466,7 @@ export function PipelineView({
     }));
     onUpdateNodes(working);
 
-    const stepDelay = 340;
+    const stepDelay = 240;
     let stopAtIndex: number | null = null;
 
     const blockAt = (idx: number, node: PipelineNode, msg: string) => {
@@ -240,6 +482,28 @@ export function PipelineView({
       );
       onUpdateNodes(working);
       onAppendLog({ nodeTitle: node.title, level: 'error', message: msg });
+      if (errorHandlerNode && errorHandlerNode.config.fallback_to_review !== false) {
+        const retries = Math.max(0, Number(errorHandlerNode.config.max_retries ?? 2) || 0);
+        const channel = String(errorHandlerNode.config.alert_channel ?? 'in_app');
+        onAppendLog({
+          nodeTitle: errorHandlerNode.title,
+          level: 'warn',
+          message: `Fallback active: ${retries} retry attempt(s), alert via ${channel}, keeping draft in Review queue.`,
+        });
+      }
+      if (autoCfg.webhookEnabled && autoCfg.alertOnPublishFailure && autoCfg.webhookUrl.startsWith('https://')) {
+        fetch('/api/automation/webhook', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            webhookUrl: autoCfg.webhookUrl,
+            event: 'pipeline_blocked',
+            title: `Pipeline blocked at ${node.title}`,
+            message: msg,
+            campaignName: nextSource?.campaignRules?.title,
+          }),
+        }).catch(() => {});
+      }
       setSelectedNodeId(node.id);
       setIsRunning(false);
       onMarkRunComplete();
@@ -258,30 +522,125 @@ export function PipelineView({
         if (stopAtIndex !== null && idx > stopAtIndex) return;
 
         // Real permitted-source gate on Node 2
-        if (node.kind === 'sources' && !permittedSource) {
+        if (node.kind === 'sources' && !nextSource) {
           blockAt(idx, node, 'Stopped: no source with permission == true and status == new.');
           return;
         }
 
-        // Strict hook rules gate on Node 5
+        // Strict hook rules gate
         if (node.kind === 'hook' && !hookValidation.valid) {
           blockAt(idx, node, `Blocked on hook step: ${hookValidation.issues.join(' ')}`);
           return;
         }
 
-        // Critical Neutrality Check guardrail on Node 8
+        // Duplicate hook check gate (warns by default, blocks when block_on_duplicate is enabled)
+        let logLevel: FlowLogEntry['level'] = 'success';
+        let message = 'Completed';
+
+        if (node.kind === 'duplicate_check') {
+          const threshold = Number(node.config.similarity_threshold ?? 0.8);
+          const ignoreRejected = node.config.ignore_rejected !== false;
+          const dup = checkDuplicateHook(activeHook, clips, threshold, ignoreRejected);
+          if (dup.isDuplicate && Boolean(node.config.block_on_duplicate)) {
+            blockAt(idx, node, `Blocked: ${dup.message}`);
+            return;
+          }
+          if (dup.isDuplicate) {
+            logLevel = 'warn';
+            message = `Warning: ${dup.message} (block_on_duplicate is off)`;
+          } else {
+            message = dup.message;
+          }
+        }
+
+        // Critical Neutrality Check guardrail
         if (node.kind === 'neutrality' && !neutrality.ok) {
           blockAt(idx, node, neutrality.logMessage);
           return;
         }
 
-        let message = 'Completed';
-        if (node.kind === 'schedule') message = `Trigger ready (${settings.publishTimes.length} slots/day)`;
-        if (node.kind === 'sources' && permittedSource) message = `Picked permitted source: ${permittedSource.title}`;
-        if (node.kind === 'transcribe') message = 'Whisper word_timestamps ready (auto language)';
+        // Campaign rules compliance gate
+        if (node.kind === 'campaign_check') {
+          if (nextSource?.campaignRules) {
+            const cutMax = Math.max(15, Number(sequence.find((n) => n.kind === 'cut')?.config.max_seconds ?? 40) || 40);
+            const durationSec = Math.min(45, Math.max(15, clips[0]?.durationSec ?? 34));
+            const checks = evaluateClipAgainstCampaignRules(
+              { hook: effectiveHook, caption: effectiveCaption, durationSec },
+              nextSource.campaignRules,
+              settings.bannedWords,
+              settings.neutralReplacements
+            );
+            const hardFails = checks.filter((c) => c.status === 'fail');
+            if (hardFails.length > 0) campaignHardFail = true;
+            const hashtagWarn = checks.find((c) => c.label === 'Required hashtags' && c.status === 'warn');
+            const durationWarn = checks.find((c) => c.label === 'Reel duration' && c.status === 'warn');
+            const shouldBlock =
+              Boolean(node.config.block_on_fail !== false) &&
+              (hardFails.length > 0 ||
+                (Boolean(node.config.require_hashtags) && Boolean(hashtagWarn)) ||
+                (Boolean(node.config.enforce_duration !== false) && durationSec > cutMax));
+
+            if (shouldBlock) {
+              const reason =
+                hardFails.map((c) => c.detail).join(' ') ||
+                hashtagWarn?.detail ||
+                `Duration ${durationSec}s exceeds ${cutMax}s max.`;
+              blockAt(idx, node, `Blocked by campaign rules: ${reason}`);
+              return;
+            }
+            const warns = checks.filter((c) => c.status === 'warn');
+            if (warns.length > 0 || durationWarn) {
+              logLevel = 'warn';
+              message = `Campaign "${nextSource.campaignRules.title}" passed with ${warns.length} warning(s): ${warns[0]?.detail ?? ''}`;
+            } else {
+              message = `Campaign "${nextSource.campaignRules.title}" passed all compliance checks.`;
+            }
+          } else {
+            message = 'Non-campaign debate — standard neutrality rules applied.';
+          }
+        }
+
+        // Human approval gate before automated publishing
+        if (node.kind === 'approval_gate') {
+          const requireApproval = node.config.require_approval !== false;
+          const bypassIfScheduled = node.config.bypass_if_scheduled !== false;
+          const autoApproveNeutral = Boolean(node.config.auto_approve_neutral);
+          const scheduledCount = clips.filter((c) => c.status === 'scheduled').length;
+          const reviewCount = clips.filter((c) => c.status === 'review').length;
+
+          if (requireApproval && !autoApproveNeutral && !(bypassIfScheduled && scheduledCount > 0)) {
+            blockAt(
+              idx,
+              node,
+              `Paused for human approval: ${reviewCount} clip(s) waiting in Dashboard Review queue and 0 scheduled.`
+            );
+            return;
+          }
+          message =
+            bypassIfScheduled && scheduledCount > 0
+              ? `Approved: ${scheduledCount} clip(s) scheduled, ${reviewCount} waiting in Review queue.`
+              : autoApproveNeutral
+                ? 'Auto-approved (neutrality check passed).'
+                : 'Human approval gate disabled — continuing.';
+        }
+
+        if (node.kind === 'schedule') {
+          message = `Trigger ready (${settings.publishTimes.length} slots/day · Africa/Casablanca)`;
+        }
+        if (node.kind === 'sources' && nextSource) {
+          message = `Picked permitted source: ${nextSource.title}`;
+        }
+        if (node.kind === 'transcribe') {
+          const directVideo = isDirectVideoUrl(nextSource?.url ?? '');
+          const words = sampleTranscript.trim().split(/\s+/).filter(Boolean).length;
+          const hasAr = /[\u0600-\u06FF]/.test(sampleTranscript);
+          const hasEn = /[A-Za-z]{2,}/.test(sampleTranscript);
+          const langLabel = hasAr && hasEn ? 'AR + EN' : hasAr ? 'AR' : 'EN';
+          message = `Transcript ready (${words} words, ${langLabel}, ${directVideo ? 'direct video URL' : 'campaign/text link'})`;
+        }
         if (node.kind === 'topic_finder') {
-          const textHint = permittedSource
-            ? `${permittedSource.title} ${permittedSource.campaignRules?.rulesSummary ?? ''} ${activeHook}`
+          const textHint = nextSource
+            ? `${nextSource.title} ${nextSource.campaignRules?.rulesSummary ?? ''} ${activeHook}`
             : activeHook;
           const fallbackTheme =
             node.config.prefer_winning_theme !== false && winner.theme !== 'any'
@@ -290,11 +649,12 @@ export function PipelineView({
                 ? settings.theme
                 : 'cosmos';
           const detectedCore = inferTopicFromText(textHint, fallbackTheme);
+          detectedTopic = detectedCore;
           const autoAdd = node.config.auto_add_campaign_topics !== false;
           const maxNew = Math.max(1, Number(node.config.max_new_topics ?? 3) || 3);
           const newlyDerived =
-            permittedSource && autoAdd
-              ? deriveCampaignTopicsFromSource(permittedSource, campaignTopics).slice(0, maxNew)
+            nextSource && autoAdd
+              ? deriveCampaignTopicsFromSource(nextSource, campaignTopics).slice(0, maxNew)
               : [];
           if (newlyDerived.length > 0 && onAddCampaignTopics) {
             onAddCampaignTopics(newlyDerived);
@@ -304,15 +664,39 @@ export function PipelineView({
               ? `Found topic "${TOPIC_META[detectedCore].tag}" + added ${newlyDerived.length} campaign topic(s): ${newlyDerived.map((t) => t.tag).join(', ')}`
               : `Auto-detected topic: ${TOPIC_META[detectedCore].tag} (${campaignTopics.length} campaign topic(s) tracked)`;
         }
-        if (node.kind === 'moment') message = `Best 25–40s moment matched (${settings.theme})`;
-        if (node.kind === 'hook') message = `Hook validated (${activeHook.length}/${activeHookMaxChars} chars, question-first)`;
-        if (node.kind === 'cut') message = 'Cut 1080×1920 9:16 structure';
-        if (node.kind === 'captions') message = '3 words/line white + yellow active word';
-        if (node.kind === 'neutrality') message = neutrality.logMessage;
+        if (node.kind === 'moment') {
+          const minSec = Math.max(10, Number(node.config.min_seconds ?? 25) || 25);
+          const maxSec = Math.max(minSec, Number(node.config.max_seconds ?? 40) || 40);
+          const durationSec = Math.min(maxSec, Math.max(minSec, clips[0]?.durationSec ?? 34));
+          message = `Balanced ${durationSec}s moment matched (range ${minSec}–${maxSec}s, topic ${TOPIC_META[detectedTopic].tag})`;
+        }
+        if (node.kind === 'hook') {
+          message = `Hook validated (${activeHook.length}/${activeHookMaxChars} chars, question-first)`;
+        }
+        if (node.kind === 'cut') {
+          const maxSec = Math.max(15, Number(node.config.max_seconds ?? 40) || 40);
+          const dur = Math.min(maxSec, Math.max(15, clips[0]?.durationSec ?? 34));
+          const script = buildDefaultScriptFromClip({
+            hook: activeHook,
+            transcript: sampleTranscript,
+            durationSec: dur,
+            topic: detectedTopic,
+          });
+          message = `Planned ${script.scenes.length} contiguous scenes (${dur}s / ${maxSec}s max · 1080×1920 9:16)`;
+        }
+        if (node.kind === 'captions') {
+          const wpl = Math.max(1, Number(node.config.words_per_line ?? 3) || 3);
+          const activeColor = String(node.config.active_color ?? '#FACC15');
+          const lines = chunkCaptions(sampleTranscript, wpl);
+          message = `Chunked ${lines.length} caption line(s) at ${wpl} words/line (active ${activeColor})`;
+        }
+        if (node.kind === 'neutrality') {
+          message = neutrality.logMessage;
+        }
         if (node.kind === 'publish') {
-          if (permittedSource) {
+          if (nextSource) {
             generatedClip = buildClipFromPipelineRun({
-              source: permittedSource,
+              source: nextSource,
               settings,
               winningTheme: winner.theme,
               hook: activeHook,
@@ -324,7 +708,55 @@ export function PipelineView({
             message = `Scheduled for ${settings.publishTimes.join(', ')} Morocco time`;
           }
         }
-        if (node.kind === 'comments') message = `Comments ranked (${settings.topicWindowDays}d): ${winner.comments} on ${TOPIC_META[winner.theme === 'any' ? 'cosmos' : winner.theme].tag}`;
+        if (node.kind === 'cross_publish') {
+          const enableTt = node.config.publish_tiktok !== false;
+          const enableYt = node.config.publish_youtube_shorts !== false;
+          const appendShorts = node.config.append_shorts_tag !== false;
+          const mode = String(node.config.tiktok_mode ?? 'draft');
+          const targets: string[] = [];
+          if (enableTt) targets.push(`TikTok (${mode})`);
+          if (enableYt) targets.push(`YouTube${appendShorts ? ' #Shorts' : ''}`);
+          const ytPayload = buildQuickSharePayload(
+            {
+              hook: activeHook,
+              caption: activeCaption,
+              hashtags: generatedClip?.hashtags ?? clips[0]?.hashtags ?? ['#debate'],
+              permalink: generatedClip?.permalink,
+            },
+            'youtube'
+          );
+          message =
+            targets.length > 0
+              ? `Prepared ${targets.join(' + ')} metadata (${ytPayload.copyText.length} chars YT caption)`
+              : 'Cross-publishing disabled — Instagram Reels only.';
+        }
+        if (node.kind === 'submission_tracker') {
+          const windowMin = Math.max(5, Number(node.config.window_minutes ?? 30) || 30);
+          const warnMin = Math.max(1, Number(node.config.warn_under_minutes ?? 10) || 10);
+          const pending = clips.filter(
+            (c) =>
+              c.status === 'published' &&
+              Boolean(c.campaignName) &&
+              (c.submissionStatus ?? 'not_submitted') === 'not_submitted'
+          );
+          const expired = pending.filter((c) => getSubmissionCountdown(c.submissionDeadlineAt).expired);
+          const urgent = pending.filter((c) => {
+            const cd = getSubmissionCountdown(c.submissionDeadlineAt);
+            return cd.active && !cd.expired && cd.secondsLeft <= warnMin * 60;
+          });
+          if (expired.length > 0 || urgent.length > 0) {
+            logLevel = 'warn';
+            message = `${pending.length} unsubmitted campaign link(s): ${expired.length} expired, ${urgent.length} under ${warnMin}m left (${windowMin}m window).`;
+          } else if (pending.length > 0) {
+            logLevel = 'warn';
+            message = `${pending.length} published campaign clip(s) waiting for live permalink submission (${windowMin}m window).`;
+          } else {
+            message = `All published campaign links submitted (monitoring ${windowMin}m payout window).`;
+          }
+        }
+        if (node.kind === 'comments') {
+          message = `Comments ranked (${settings.topicWindowDays}d): ${winner.comments} on ${TOPIC_META[winner.theme === 'any' ? 'cosmos' : winner.theme].tag}`;
+        }
         if (node.kind === 'doubledown') {
           if (settings.autoTopicLock && winner.theme !== 'any') {
             onApplyWinningTheme(winner.theme);
@@ -333,33 +765,45 @@ export function PipelineView({
             message = `Auto-lock off — kept active theme "${settings.theme}" (winner: ${winner.theme})`;
           }
         }
+        if (node.kind === 'error_handler') {
+          const retries = Math.max(0, Number(node.config.max_retries ?? 2) || 0);
+          const fallback = node.config.fallback_to_review !== false ? 'Review queue fallback ON' : 'fallback OFF';
+          const channel = String(node.config.alert_channel ?? 'in_app');
+          const hasSafeMediaUrl = Boolean(nextSource?.url && /^https?:\/\//i.test(nextSource.url));
+          if (!hasSafeMediaUrl) {
+            logLevel = 'warn';
+            message = `Armed (${retries} retries · ${channel} · ${fallback}) — warning: source URL missing.`;
+          } else {
+            message = `Armed (${retries} retries · ${channel} · ${fallback}) — source URL verified.`;
+          }
+        }
 
         working = working.map((n) =>
           n.id === node.id ? { ...n, status: 'success', lastMessage: message } : n
         );
         onUpdateNodes(working);
-        onAppendLog({ nodeTitle: node.title, level: 'success', message });
+        onAppendLog({ nodeTitle: node.title, level: logLevel, message });
 
         if (idx === sequence.length - 1) {
-          if (permittedSource) {
-            const derivedTopics = deriveCampaignTopicsFromSource(permittedSource, campaignTopics);
+          if (nextSource) {
+            const derivedTopics = deriveCampaignTopicsFromSource(nextSource, campaignTopics);
             if (derivedTopics.length > 0 && onAddCampaignTopics) {
               onAddCampaignTopics(derivedTopics);
             }
             if (!generatedClip) {
               generatedClip = buildClipFromPipelineRun({
-                source: permittedSource,
+                source: nextSource,
                 settings,
                 winningTheme: winner.theme,
-                hook: activeHook,
-                caption: activeCaption,
+                hook: effectiveHook,
+                caption: effectiveCaption,
                 existingClips: clips,
               });
             }
             const firstCampaignTopic =
               derivedTopics[0] ??
-              campaignTopics.find((t) => t.sourceId === permittedSource.id);
-            if (generatedClip && firstCampaignTopic && permittedSource.campaignRules) {
+              campaignTopics.find((t) => t.sourceId === nextSource.id);
+            if (generatedClip && firstCampaignTopic && nextSource.campaignRules) {
               generatedClip = {
                 ...generatedClip,
                 customTopicId: firstCampaignTopic.id,
@@ -370,20 +814,108 @@ export function PipelineView({
                 ).slice(0, 6),
               };
             }
+            if (generatedClip && autoCfg.autoPickBestSlot) {
+              const bestSlot = pickBestOpenSlotPerPlatform(
+                settings.publishTimes,
+                clips,
+                'youtube'
+              );
+              generatedClip = { ...generatedClip, scheduleSlot: bestSlot };
+            }
+            if (generatedClip && liveTranscript) {
+              generatedClip = {
+                ...generatedClip,
+                transcriptSnippet: liveTranscript.slice(0, 1200),
+                episodeTranscript: liveTranscript,
+              };
+            }
+            if (generatedClip && autoCfg.autoScoreDecision && decisionVerdict) {
+              const approval = evaluateAutoApproval({
+                config: autoCfg,
+                neutralityOk: neutrality.ok,
+                campaignHardFail,
+                verdict: decisionVerdict,
+              });
+              generatedClip = { ...generatedClip, status: approval.status };
+              onAppendLog({
+                nodeTitle: 'Decision AI',
+                level: approval.status === 'scheduled' ? 'success' : 'info',
+                message: approval.reason,
+              });
+              if (
+                approval.status === 'scheduled' &&
+                autoCfg.webhookEnabled &&
+                autoCfg.webhookUrl.startsWith('https://')
+              ) {
+                fetch('/api/automation/webhook', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    webhookUrl: autoCfg.webhookUrl,
+                    event: 'clip_auto_scheduled',
+                    title: 'Clip auto-scheduled',
+                    message: `${generatedClip.hook} (${generatedClip.scheduleSlot})`,
+                    clipId: generatedClip.id,
+                    campaignName: generatedClip.campaignName,
+                  }),
+                }).catch(() => {});
+              }
+            }
           }
           if (generatedClip) {
+            if (autoTagResult) {
+              generatedClip = {
+                ...generatedClip,
+                autoTags: autoTagResult,
+                hashtags: mergeAutoTagsIntoHashtags(
+                  generatedClip.hashtags,
+                  autoTagResult.campaignTags,
+                  12
+                ),
+              };
+              onAppendLog({
+                nodeTitle: 'Auto-Tag AI',
+                level: 'success',
+                message: `Tagged ${autoTagResult.campaignTags.join(' ')} · ${autoTagResult.platformCategories.map((p) => p.category).join(', ')} · ${autoTagResult.complianceBadges.map((b) => b.label).join(', ')}.`,
+              });
+            }
+            const createdId = generatedClip.id;
             onCreateClipFromRun?.(generatedClip);
             setCreatedClipInfo(generatedClip);
             onAppendLog({
               nodeTitle: 'Clip Created',
               level: 'success',
-              message: `Created Review clip (${generatedClip.id}) from "${generatedClip.sourceTitle}" at slot ${generatedClip.scheduleSlot}.`,
+              message: `Created ${generatedClip.status === 'scheduled' ? 'Scheduled' : 'Review'} clip (${generatedClip.id}) from "${generatedClip.sourceTitle}" at slot ${generatedClip.scheduleSlot}.`,
             });
+            if (!autoTagResult && autoCfg.autoFixNeutralityAndTags) {
+              void autoTagPromise.then((lateTags) => {
+                if (!lateTags) return;
+                onUpdateClipAutoTags?.(createdId, lateTags);
+                setCreatedClipInfo((prev) =>
+                  prev && prev.id === createdId
+                    ? {
+                        ...prev,
+                        autoTags: lateTags,
+                        hashtags: mergeAutoTagsIntoHashtags(
+                          prev.hashtags,
+                          lateTags.campaignTags,
+                          12
+                        ),
+                      }
+                    : prev
+                );
+                onAppendLog({
+                  nodeTitle: 'Auto-Tag AI',
+                  level: 'success',
+                  message: `Tagged ${lateTags.campaignTags.join(' ')} · ${lateTags.complianceBadges.map((b) => b.label).join(', ')}.`,
+                });
+              });
+            }
           }
           setIsRunning(false);
           onMarkRunComplete();
         }
-      }, idx * stepDelay + 220);
+      }, idx * stepDelay + 160);
 
       runTimerRef.current.push(tStart, tEnd);
     });
@@ -445,7 +977,7 @@ export function PipelineView({
     onAppendLog({
       nodeTitle: 'Pipeline',
       level: 'info',
-      message: 'Reset pipeline layout to the 12 default nodes.',
+      message: `Reset pipeline layout to the ${defaults.length} default nodes.`,
     });
   }
 
@@ -621,6 +1153,20 @@ export function PipelineView({
         </div>
       </div>
 
+      {/* Inline Automation Toggles */}
+      {onUpdateSettings && (
+        <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 overflow-hidden">
+          <PipelineAutomationBar
+            config={resolveAutomationConfig(settings)}
+            isAr={isAr}
+            onChange={(nextAutomation) =>
+              onUpdateSettings({ ...settings, automation: nextAutomation })
+            }
+            onOpenSettings={onOpenSettings}
+          />
+        </div>
+      )}
+
       {/* Blocked Alert Banner */}
       {lastBlockedMsg && (
         <div
@@ -660,6 +1206,11 @@ export function PipelineView({
               <div dir="auto" className="bidi-text text-xs opacity-90 truncate mt-0.5">
                 {createdClipInfo.sourceTitle} · {TOPIC_META[createdClipInfo.topic].tag} · {createdClipInfo.hook}
               </div>
+              {createdClipInfo.autoTags && (
+                <div className="mt-2">
+                  <ClipAutoTagBadges autoTags={createdClipInfo.autoTags} isAr={isAr} />
+                </div>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -856,9 +1407,7 @@ export function PipelineView({
                     </div>
                     <div className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
                       {node.status === 'blocked'
-                        ? node.kind === 'hook'
-                          ? 'Blocked — hook rules failed'
-                          : 'Blocked — banned word'
+                        ? getBlockedSubtitle(node.kind)
                         : node.status === 'skipped'
                           ? 'Skipped'
                           : node.subtitle}
@@ -1066,6 +1615,180 @@ export function PipelineView({
                 </div>
               )}
 
+              {/* Duplicate Hook Check live diagnostic */}
+              {selectedNode.kind === 'duplicate_check' && (
+                <div
+                  className={`rounded-lg p-3 text-xs space-y-1.5 ${
+                    liveDuplicateCheck.isDuplicate
+                      ? selectedNode.config.block_on_duplicate
+                        ? 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300'
+                        : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                      : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                  }`}
+                >
+                  <div dir="auto" className="bidi-text font-semibold">
+                    {liveDuplicateCheck.message}
+                  </div>
+                  <div className="text-[11px] opacity-85">
+                    {liveDuplicateCheck.isDuplicate && !selectedNode.config.block_on_duplicate
+                      ? isAr
+                        ? 'وضع التحذير نشط — فعّل block_on_duplicate لإيقاف التشغيل عند التكرار.'
+                        : 'Warn mode active — toggle block_on_duplicate on to stop runs on duplicates.'
+                      : isAr
+                        ? `تمت المقارنة مع ${clips.length} مقطع.`
+                        : `Compared against ${clips.length} clip(s) in workspace.`}
+                  </div>
+                </div>
+              )}
+
+              {/* Campaign Rules Compliance live diagnostic */}
+              {selectedNode.kind === 'campaign_check' && (
+                <div className="rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#0D0E10] p-3 text-xs space-y-2">
+                  <div className="font-semibold text-neutral-900 dark:text-neutral-100">
+                    {permittedSource?.campaignRules
+                      ? permittedSource.campaignRules.title
+                      : isAr
+                        ? 'مصدر نقاش عادي (ليس حملة)'
+                        : 'Non-campaign debate source'}
+                  </div>
+                  {liveCampaignChecks ? (
+                    <div className="space-y-1.5">
+                      {liveCampaignChecks.map((check) => (
+                        <div key={check.label} className="flex items-start justify-between gap-2 text-[11px]">
+                          <span className="text-neutral-700 dark:text-neutral-300 font-medium">{check.label}</span>
+                          <span
+                            className={`font-semibold uppercase shrink-0 ${
+                              check.status === 'pass'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : check.status === 'fail'
+                                  ? 'text-red-700 dark:text-red-400'
+                                  : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {check.status}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                      {isAr
+                        ? 'سيتم تطبيق قواعد الحياد الأساسية على هذا المصدر.'
+                        : 'Standard neutrality rules apply. Add a Content Rewards campaign source to enforce required hashtags and duration limits.'}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Human Approval Gate live diagnostic */}
+              {selectedNode.kind === 'approval_gate' && (
+                <div className="rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#0D0E10] p-3 text-xs space-y-2">
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <div className="rounded-md bg-white dark:bg-[#15171A] border border-neutral-200 dark:border-neutral-800 px-2.5 py-2">
+                      <div className="text-neutral-500 dark:text-neutral-400">{isAr ? 'قيد المراجعة' : 'In Review'}</div>
+                      <div className="text-base font-bold font-mono tabular-nums text-neutral-900 dark:text-neutral-50">
+                        {liveQueueStats.reviewCount}
+                      </div>
+                    </div>
+                    <div className="rounded-md bg-white dark:bg-[#15171A] border border-neutral-200 dark:border-neutral-800 px-2.5 py-2">
+                      <div className="text-neutral-500 dark:text-neutral-400">{isAr ? 'مجدول' : 'Scheduled'}</div>
+                      <div className="text-base font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {liveQueueStats.scheduledCount}
+                      </div>
+                    </div>
+                  </div>
+                  {onOpenDashboard && (
+                    <button
+                      type="button"
+                      onClick={onOpenDashboard}
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      {isAr ? 'فتح قائمة المراجعة في لوحة التحكم' : 'Review clips in Dashboard'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Cross-Publish preview diagnostic */}
+              {selectedNode.kind === 'cross_publish' && (
+                <div className="rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#0D0E10] p-3 text-xs space-y-2">
+                  <div className="font-semibold text-neutral-900 dark:text-neutral-100">
+                    {isAr ? 'معاينة النشر المتعدد' : 'Multi-platform payload'}
+                  </div>
+                  <div className="space-y-1 text-[11px] text-neutral-600 dark:text-neutral-300">
+                    <div>
+                      <strong>TikTok:</strong>{' '}
+                      {selectedNode.config.publish_tiktok !== false
+                        ? `${String(selectedNode.config.tiktok_mode ?? 'draft')} · ${liveCrossPublish.tiktok.copyText.length} chars`
+                        : isAr ? 'معطّل' : 'Disabled'}
+                    </div>
+                    <div>
+                      <strong>YouTube:</strong>{' '}
+                      {selectedNode.config.publish_youtube_shorts !== false
+                        ? `${selectedNode.config.append_shorts_tag !== false ? '#Shorts appended · ' : ''}${liveCrossPublish.youtube.copyText.length} chars`
+                        : isAr ? 'معطّل' : 'Disabled'}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* 30m Submission Tracker live diagnostic */}
+              {selectedNode.kind === 'submission_tracker' && (
+                <div
+                  className={`rounded-lg p-3 text-xs space-y-2 ${
+                    liveQueueStats.expiredSubmissionCount > 0 || liveQueueStats.urgentSubmissionCount > 0
+                      ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border border-amber-200 dark:border-amber-900'
+                      : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-900'
+                  }`}
+                >
+                  <div className="font-semibold">
+                    {liveQueueStats.pendingSubmissionCount > 0
+                      ? isAr
+                        ? `${liveQueueStats.pendingSubmissionCount} رابط حملة بانتظار الإرسال (${liveQueueStats.expiredSubmissionCount} منتهي)`
+                        : `${liveQueueStats.pendingSubmissionCount} unsubmitted campaign link(s) (${liveQueueStats.expiredSubmissionCount} expired)`
+                      : isAr
+                        ? 'كل روابط الحملات المنشورة مرسلة'
+                        : 'No overdue campaign link submissions'}
+                  </div>
+                  {onOpenDashboard && (
+                    <button
+                      type="button"
+                      onClick={onOpenDashboard}
+                      className="w-full px-3 py-1.5 rounded-lg border border-current/25 bg-white/80 dark:bg-black/20 text-xs font-semibold cursor-pointer"
+                    >
+                      {isAr ? 'فتح متتبع الروابط في لوحة التحكم' : 'Open Dashboard tracker'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Failure Alert & Retry live diagnostic */}
+              {selectedNode.kind === 'error_handler' && (
+                <div className="rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#0D0E10] p-3 text-xs space-y-1.5">
+                  <div className="font-semibold text-neutral-900 dark:text-neutral-100">
+                    {isAr ? 'سياسة الحماية من الأعطال' : 'Resilience policy'}
+                  </div>
+                  <div className="text-[11px] text-neutral-600 dark:text-neutral-300 space-y-0.5">
+                    <div>
+                      {isAr ? 'إعادة المحاولة:' : 'Retries:'}{' '}
+                      <strong className="font-mono">{String(selectedNode.config.max_retries ?? 2)}</strong>
+                    </div>
+                    <div>
+                      {isAr ? 'قناة التنبيه:' : 'Alert channel:'}{' '}
+                      <strong className="font-mono">{String(selectedNode.config.alert_channel ?? 'in_app')}</strong>
+                    </div>
+                    <div>
+                      {isAr ? 'الاحتياطي:' : 'Fallback:'}{' '}
+                      <strong>
+                        {selectedNode.config.fallback_to_review !== false
+                          ? isAr ? 'قائمة المراجعة اليدوية' : 'Manual Review queue'
+                          : isAr ? 'معطّل' : 'Disabled'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {selectedNode.kind === 'custom' && (
                 <button
                   type="button"
@@ -1108,9 +1831,11 @@ export function PipelineView({
                 className={`bidi-text flex-1 ${
                   entry.level === 'error'
                     ? 'text-red-700 dark:text-red-400 font-semibold'
-                    : entry.level === 'success'
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : 'text-neutral-600 dark:text-neutral-300'
+                    : entry.level === 'warn'
+                      ? 'text-amber-700 dark:text-amber-400 font-medium'
+                      : entry.level === 'success'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-neutral-600 dark:text-neutral-300'
                 }`}
               >
                 {entry.message}

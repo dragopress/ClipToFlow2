@@ -1,5 +1,6 @@
 import type {
   AiPlatformId,
+  ClipItem,
   McpConfig,
   SocialPlatformId,
   ThemePreference,
@@ -190,4 +191,97 @@ export function buildMcpConfigSnippet(mcp: McpConfig): string {
     },
   };
   return JSON.stringify(snippet, null, 2);
+}
+
+export type QuickSharePlatformId = 'tiktok' | 'instagram' | 'youtube';
+
+export const QUICK_SHARE_PLATFORMS: Array<{
+  id: QuickSharePlatformId;
+  label: string;
+  labelAr: string;
+  uploadUrl: string;
+  hintEn: string;
+  hintAr: string;
+}> = [
+  {
+    id: 'tiktok',
+    label: 'TikTok',
+    labelAr: 'تيك توك',
+    uploadUrl: 'https://www.tiktok.com/tiktokstudio/upload',
+    hintEn: 'Copies caption & opens TikTok Studio',
+    hintAr: 'ينسخ الوصف ويفتح TikTok Studio',
+  },
+  {
+    id: 'instagram',
+    label: 'Instagram',
+    labelAr: 'إنستغرام',
+    uploadUrl: 'https://www.instagram.com/',
+    hintEn: 'Copies caption & opens Instagram Reels',
+    hintAr: 'ينسخ الوصف ويفتح إنستغرام',
+  },
+  {
+    id: 'youtube',
+    label: 'YouTube',
+    labelAr: 'يوتيوب',
+    uploadUrl: 'https://studio.youtube.com/',
+    hintEn: 'Copies title + #Shorts & opens YouTube Studio',
+    hintAr: 'ينسخ العنوان و #Shorts ويفتح YouTube Studio',
+  },
+];
+
+export interface QuickSharePayload {
+  platform: QuickSharePlatformId;
+  label: string;
+  labelAr: string;
+  url: string;
+  copyText: string;
+  shareTitle: string;
+  shareText: string;
+}
+
+export function buildQuickSharePayload(
+  clip: Pick<ClipItem, 'hook' | 'caption' | 'hashtags' | 'permalink'>,
+  platform: QuickSharePlatformId,
+  customProfileUrl = ''
+): QuickSharePayload {
+  const meta = QUICK_SHARE_PLATFORMS.find((p) => p.id === platform) ?? QUICK_SHARE_PLATFORMS[0];
+  const baseTags = Array.from(
+    new Set(
+      (clip.hashtags ?? [])
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .map((t) => (t.startsWith('#') ? t : `#${t}`))
+    )
+  );
+  if (platform === 'youtube' && !baseTags.some((t) => t.toLowerCase() === '#shorts')) {
+    baseTags.push('#Shorts');
+  }
+  const tagLine = baseTags.join(' ');
+  const hook = clip.hook.trim();
+  const caption = clip.caption.trim();
+
+  const copyParts =
+    platform === 'youtube'
+      ? [hook.slice(0, 100), caption, tagLine].filter(Boolean)
+      : [hook, caption, tagLine].filter(Boolean);
+  const copyText = copyParts.join('\n\n').slice(0, 2200);
+
+  const safeCustom = normalizeSafeExternalUrl(customProfileUrl, platform);
+  const url =
+    platform === 'instagram' && safeCustom
+      ? safeCustom
+      : meta.uploadUrl;
+
+  const safePermalink = clip.permalink ? normalizeSafeExternalUrl(clip.permalink) : null;
+  const shareText = safePermalink ? `${copyText}\n\n${safePermalink}` : copyText;
+
+  return {
+    platform,
+    label: meta.label,
+    labelAr: meta.labelAr,
+    url,
+    copyText,
+    shareTitle: hook || 'ClipFlow Reel',
+    shareText,
+  };
 }

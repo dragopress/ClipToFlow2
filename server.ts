@@ -16,6 +16,14 @@ import {
   VISUAL_MOTIF_LIST,
 } from './src/utils/visualBgGenerator.ts';
 import { buildAutoSourceFromLink } from './src/utils/campaignTopics.ts';
+import {
+  extractReferenceMaterialsFromHtml,
+  extractReferenceMaterialsFromText,
+  mergeReferenceMaterials,
+  resolveDirectDownloadUrl,
+  sanitizeDownloadFilename,
+  sanitizeReferenceMaterials,
+} from './src/utils/referenceMaterials.ts';
 import { buildOfflineVideoMoments, isDirectVideoUrl } from './src/utils/videoLinks.ts';
 import {
   clearRuntimeProviderCredentials,
@@ -41,6 +49,11 @@ import {
   type ConnectedInstagramPage,
   type OAuthProviderId,
 } from './server/oauthHelpers.ts';
+import { registerAiFeatureRoutes } from './server/aiFeatures.ts';
+import { registerAutomationRoutes } from './server/automationRoutes.ts';
+import { registerPublishRoutes } from './server/publishRoutes.ts';
+import { registerVideoNormalizeRoute } from './server/videoNormalizeRoute.ts';
+import { registerContentRewardsRoutes } from './server/contentRewardsRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -103,7 +116,33 @@ async function startServer() {
   const app = express();
   // Trust Nginx reverse proxy so Secure + SameSite=None OAuth cookies persist in iframe
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '100kb' }));
+  const defaultJsonParser = express.json({ limit: '100kb' });
+  const transcriptJsonParser = express.json({ limit: '512kb' });
+  const routeScopedJsonPaths = new Set([
+    '/api/ai/analyze-doc',
+    '/api/ai/semantic-match',
+    '/api/ai/transcribe',
+    '/api/video/normalize-reels',
+  ]);
+  const transcriptJsonPaths = new Set([
+    '/api/find-moments',
+    '/api/find-moments-from-link',
+  ]);
+  app.use((req, res, next) => {
+    const normalizedPath = req.path.replace(/\/+$/, '').toLowerCase();
+    if (
+      routeScopedJsonPaths.has(normalizedPath) ||
+      normalizedPath.startsWith('/api/video/compose-')
+    ) {
+      next();
+      return;
+    }
+    if (transcriptJsonPaths.has(normalizedPath)) {
+      transcriptJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   const SESSION_COOKIE_OPTS = {
     httpOnly: true,
@@ -378,240 +417,11 @@ async function startServer() {
     res.json({ redirectUri, providers });
   });
 
-  app.get('/api/publish/readiness', (req, res) => {
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const sessionId = cookies[SESSION_COOKIE_NAME];
-    const igRec = getProviderSessionRecord(sessionId, 'instagram');
-    const ttRec = getProviderSessionRecord(sessionId, 'tiktok');
-    res.json({
-      instagram: {
-        connected: Boolean(igRec?.accessToken),
-        ready: Boolean(igRec?.accessToken && igRec.account.instagramBusinessAccountId),
-        displayName: igRec?.account.displayName ?? null,
-        accountId: igRec?.account.instagramBusinessAccountId ?? null,
-        pageName: igRec?.account.pageName ?? null,
-      },
-      tiktok: {
-        connected: Boolean(ttRec?.accessToken),
-        ready: Boolean(ttRec?.accessToken),
-        displayName: ttRec?.account.displayName ?? null,
-        accountId: ttRec?.account.accountId ?? null,
-      },
-    });
-  });
-
-  app.post('/api/publish/instagram', async (req, res) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ error: 'Forbidden origin' });
-      return;
-    }
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const igRec = getProviderSessionRecord(cookies[SESSION_COOKIE_NAME], 'instagram');
-    if (!igRec?.accessToken) {
-      res.status(401).json({
-        error: 'Instagram is not connected. Open Settings → Account Connections to sign in.',
-      });
-      return;
-    }
-    const igUserId = igRec.account.instagramBusinessAccountId;
-    if (!igUserId) {
-      res.status(400).json({
-        error: 'No Instagram Business account is linked to your selected Facebook Page.',
-      });
-      return;
-    }
-    const body = req.body ?? {};
-    const mediaUrlRaw = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : '';
-    const mediaType = body.mediaType === 'image' ? 'image' : 'video';
-    const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 2200) : '';
-    const urlCheck = validatePublicCampaignUrl(mediaUrlRaw);
-    if (!urlCheck.ok || !urlCheck.normalized || !urlCheck.normalized.startsWith('https://')) {
-      res.status(400).json({
-        error: 'Provide a public https:// media URL (MP4 for Reels or JPG/PNG for posts).',
-      });
-      return;
-    }
-    const pageToken =
-      (igRec.account.pageId && igRec.pageTokens?.[igRec.account.pageId]) || igRec.accessToken;
-
-    try {
-      const containerParams = new URLSearchParams();
-      containerParams.set('caption', caption);
-      containerParams.set('access_token', pageToken);
-      if (mediaType === 'image') {
-        containerParams.set('image_url', urlCheck.normalized);
-      } else {
-        containerParams.set('media_type', 'REELS');
-        containerParams.set('video_url', urlCheck.normalized);
-        containerParams.set('share_to_feed', 'true');
-      }
-
-      const createRes = await fetch(
-        `https://graph.facebook.com/v22.0/${encodeURIComponent(igUserId)}/media`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: containerParams.toString(),
-        }
-      );
-      const createData = (await createRes.json().catch(() => ({}))) as {
-        id?: string;
-        error?: { message?: string };
-      };
-      if (!createRes.ok || !createData.id) {
-        res.status(502).json({
-          error:
-            createData.error?.message ||
-            'Instagram rejected the media container. Verify the URL is publicly accessible and instagram_content_publish permission is granted.',
-        });
-        return;
-      }
-
-      const publishParams = new URLSearchParams();
-      publishParams.set('creation_id', createData.id);
-      publishParams.set('access_token', pageToken);
-      const pubRes = await fetch(
-        `https://graph.facebook.com/v22.0/${encodeURIComponent(igUserId)}/media_publish`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: publishParams.toString(),
-        }
-      );
-      const pubData = (await pubRes.json().catch(() => ({}))) as {
-        id?: string;
-        error?: { message?: string };
-      };
-      if (!pubRes.ok || !pubData.id) {
-        res.status(202).json({
-          ok: true,
-          pending: true,
-          containerId: createData.id,
-          message:
-            pubData.error?.message ||
-            'Instagram is still processing this video container. Check your Instagram account shortly.',
-        });
-        return;
-      }
-
-      let permalink: string | undefined;
-      try {
-        const linkRes = await fetch(
-          `https://graph.facebook.com/v22.0/${encodeURIComponent(pubData.id)}?fields=permalink&access_token=${encodeURIComponent(pageToken)}`
-        );
-        const linkData = (await linkRes.json().catch(() => ({}))) as { permalink?: string };
-        if (typeof linkData.permalink === 'string' && linkData.permalink.startsWith('https://')) {
-          permalink = linkData.permalink;
-        }
-      } catch {
-        // Optional permalink lookup
-      }
-
-      res.json({
-        ok: true,
-        id: pubData.id,
-        containerId: createData.id,
-        permalink,
-      });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to reach Instagram Graph API.',
-      });
-    }
-  });
-
-  app.post('/api/publish/tiktok', async (req, res) => {
-    if (!isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ error: 'Forbidden origin' });
-      return;
-    }
-    const cookies = parseCookieHeader(req.headers.cookie);
-    const ttRec = getProviderSessionRecord(cookies[SESSION_COOKIE_NAME], 'tiktok');
-    if (!ttRec?.accessToken) {
-      res.status(401).json({
-        error: 'TikTok is not connected. Open Settings → Account Connections to sign in.',
-      });
-      return;
-    }
-    const body = req.body ?? {};
-    const mediaUrlRaw = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : '';
-    const caption = typeof body.caption === 'string' ? body.caption.trim().slice(0, 2200) : '';
-    const mode = body.mode === 'direct' ? 'direct' : 'draft';
-    const privacyLevel =
-      body.privacyLevel === 'PUBLIC_TO_EVERYONE' ||
-      body.privacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
-      body.privacyLevel === 'SELF_ONLY'
-        ? body.privacyLevel
-        : 'SELF_ONLY';
-
-    const urlCheck = validatePublicCampaignUrl(mediaUrlRaw);
-    if (!urlCheck.ok || !urlCheck.normalized || !urlCheck.normalized.startsWith('https://')) {
-      res.status(400).json({
-        error: 'Provide a public https:// MP4 video URL from a verified domain.',
-      });
-      return;
-    }
-
-    const endpoint =
-      mode === 'direct'
-        ? 'https://open.tiktokapis.com/v2/post/publish/video/init/'
-        : 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/';
-
-    const payload =
-      mode === 'direct'
-        ? {
-            post_info: {
-              title: caption,
-              privacy_level: privacyLevel,
-              disable_duet: false,
-              disable_comment: false,
-              disable_stitch: false,
-            },
-            source_info: {
-              source: 'PULL_FROM_URL',
-              video_url: urlCheck.normalized,
-            },
-          }
-        : {
-            source_info: {
-              source: 'PULL_FROM_URL',
-              video_url: urlCheck.normalized,
-            },
-          };
-
-    try {
-      const apiRes = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${ttRec.accessToken}`,
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = (await apiRes.json().catch(() => ({}))) as {
-        data?: { publish_id?: string };
-        error?: { code?: string; message?: string };
-      };
-      if (!apiRes.ok || (data.error?.code && data.error.code !== 'ok')) {
-        res.status(502).json({
-          error:
-            data.error?.message ||
-            'TikTok rejected the publish request. Verify video.publish/video.upload scopes and domain verification.',
-        });
-        return;
-      }
-      res.json({
-        ok: true,
-        publishId: data.data?.publish_id ?? null,
-        mode,
-        status: mode === 'draft' ? 'sent_to_inbox' : 'processing',
-      });
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed to reach TikTok Content Posting API.',
-      });
-    }
-  });
+  registerPublishRoutes(app);
+  registerAutomationRoutes(app);
+  registerAiFeatureRoutes(app);
+  registerVideoNormalizeRoute(app);
+  registerContentRewardsRoutes(app);
 
   app.post('/api/auth/:provider/config', (req, res) => {
     if (!isAllowedRequestOrigin(req.headers.origin)) {
@@ -1166,15 +976,470 @@ ${transcript}`;
     }
   });
 
-  app.post('/api/inspect-campaign', async (req, res) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Secrets to enable campaign inspection.',
+  async function fetchPublicPageHtml(
+    startUrl: string,
+    maxBytes = 250_000,
+    timeoutMs = 4500
+  ): Promise<string | null> {
+    let currentUrl = startUrl;
+    for (let hop = 0; hop < 4; hop += 1) {
+      const check = validatePublicCampaignUrl(currentUrl);
+      if (!check.ok || !check.normalized) return null;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const resp = await fetch(check.normalized, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'ClipFlow/1.0 (+campaign-reference-check)',
+            Accept: 'text/html,application/xhtml+xml,text/plain;q=0.8',
+          },
+        });
+
+        if (resp.status >= 300 && resp.status < 400) {
+          const location = resp.headers.get('location');
+          if (!location) return null;
+          currentUrl = new URL(location, check.normalized).toString();
+          continue;
+        }
+
+        if (!resp.ok) return null;
+        const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+        if (
+          contentType &&
+          !contentType.includes('text/html') &&
+          !contentType.includes('application/xhtml+xml') &&
+          !contentType.includes('text/plain')
+        ) {
+          return null;
+        }
+
+        if (!resp.body) {
+          const text = await resp.text();
+          return text.slice(0, maxBytes);
+        }
+
+        const reader = resp.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        while (total < maxBytes) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          const remaining = maxBytes - total;
+          if (value.byteLength > remaining) {
+            chunks.push(value.subarray(0, remaining));
+            total += remaining;
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(value);
+          total += value.byteLength;
+        }
+        return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return null;
+  }
+
+  function summarizeReferenceMaterials(refs: Array<{ kind: 'doc' | 'video' | 'image' }>): string {
+    const docs = refs.filter((r) => r.kind === 'doc').length;
+    const videos = refs.filter((r) => r.kind === 'video').length;
+    const images = refs.filter((r) => r.kind === 'image').length;
+    const parts: string[] = [];
+    if (docs > 0) parts.push(`${docs} doc${docs === 1 ? '' : 's'}`);
+    if (videos > 0) parts.push(`${videos} video${videos === 1 ? '' : 's'}`);
+    if (images > 0) parts.push(`${images} image${images === 1 ? '' : 's'}`);
+    return parts.join(', ');
+  }
+
+  const ALLOWED_PROXY_IMAGE_TYPES = new Set([
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'image/avif',
+  ]);
+  const ALLOWED_PROXY_VIDEO_TYPES = new Set([
+    'video/mp4',
+    'video/x-m4v',
+    'video/webm',
+    'video/quicktime',
+    'video/x-matroska',
+    'video/x-msvideo',
+    'video/mpeg',
+    'video/ogg',
+  ]);
+
+  const ALLOWED_DOWNLOAD_DOC_TYPES = new Set([
+    'application/pdf',
+    'application/zip',
+    'application/x-zip',
+    'application/x-zip-compressed',
+    'text/plain',
+    'text/csv',
+  ]);
+
+  const GENERIC_BINARY_TYPES = new Set([
+    '',
+    'application/octet-stream',
+    'application/binary',
+    'application/force-download',
+    'application/x-download',
+    'binary/octet-stream',
+  ]);
+
+  function inferSafeMediaMimeFromFilename(nameOrPath: string): string | null {
+    const clean = nameOrPath.split('?')[0].split('#')[0].trim().toLowerCase();
+    if (clean.endsWith('.mp4') || clean.endsWith('.m4v')) return 'video/mp4';
+    if (clean.endsWith('.webm')) return 'video/webm';
+    if (clean.endsWith('.mov')) return 'video/quicktime';
+    if (clean.endsWith('.mkv')) return 'video/x-matroska';
+    if (clean.endsWith('.avi')) return 'video/x-msvideo';
+    if (clean.endsWith('.mpeg') || clean.endsWith('.mpg')) return 'video/mpeg';
+    if (clean.endsWith('.png')) return 'image/png';
+    if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+    if (clean.endsWith('.webp')) return 'image/webp';
+    if (clean.endsWith('.gif')) return 'image/gif';
+    if (clean.endsWith('.avif')) return 'image/avif';
+    if (clean.endsWith('.pdf')) return 'application/pdf';
+    if (clean.endsWith('.zip')) return 'application/zip';
+    return null;
+  }
+
+  function inferSafeMediaMimeFromUrl(urlStr: string): string | null {
+    try {
+      const parsed = new URL(urlStr);
+      const fromPath = inferSafeMediaMimeFromFilename(parsed.pathname);
+      if (fromPath) return fromPath;
+      const dlParam = parsed.searchParams.get('filename') ?? parsed.searchParams.get('file');
+      if (dlParam) return inferSafeMediaMimeFromFilename(dlParam);
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function inferSafeMediaMimeFromContentDisposition(header: string | null): string | null {
+    if (!header) return null;
+    const utf8Match = header.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''));
+        const inferred = inferSafeMediaMimeFromFilename(decoded);
+        if (inferred) return inferred;
+      } catch {
+        // ignore malformed percent-encoding
+      }
+    }
+    const quotedMatch = header.match(/filename\s*=\s*"([^"\r\n]+)"/i);
+    if (quotedMatch?.[1]) {
+      const inferred = inferSafeMediaMimeFromFilename(quotedMatch[1]);
+      if (inferred) return inferred;
+    }
+    const plainMatch = header.match(/filename\s*=\s*([^;\s\r\n]+)/i);
+    if (plainMatch?.[1]) {
+      const inferred = inferSafeMediaMimeFromFilename(plainMatch[1]);
+      if (inferred) return inferred;
+    }
+    return null;
+  }
+
+  function inferSafeMediaMimeFromMagicBytes(buf: Buffer): string | null {
+    if (buf.length < 12) return null;
+    // MP4 / MOV / M4V (ISOBMFF 'ftyp' box at bytes 4..8)
+    if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+      const brand = buf.subarray(8, 12).toString('ascii');
+      return brand === 'qt  ' ? 'video/quicktime' : 'video/mp4';
+    }
+    // WebM / Matroska (EBML header)
+    if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+      return 'video/webm';
+    }
+    // PNG
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return 'image/png';
+    }
+    // JPEG
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'image/jpeg';
+    }
+    // GIF
+    if (buf.subarray(0, 4).toString('ascii') === 'GIF8') {
+      return 'image/gif';
+    }
+    // WebP
+    if (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return 'image/webp';
+    }
+    // PDF
+    if (buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+      return 'application/pdf';
+    }
+    // ZIP
+    if (
+      buf[0] === 0x50 &&
+      buf[1] === 0x4b &&
+      ((buf[2] === 0x03 && buf[3] === 0x04) || (buf[2] === 0x05 && buf[3] === 0x06))
+    ) {
+      return 'application/zip';
+    }
+    return null;
+  }
+
+  function isTrustedBinaryHost(urlStr: string): boolean {
+    try {
+      const host = new URL(urlStr).hostname.toLowerCase();
+      return (
+        host === 'drive.usercontent.google.com' ||
+        host === 'dl.dropboxusercontent.com' ||
+        host.endsWith('.dl.dropboxusercontent.com') ||
+        host.endsWith('.dropboxusercontent.com') ||
+        host === 'www.dropbox.com' ||
+        host === 'dropbox.com' ||
+        host.endsWith('.googleusercontent.com')
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async function fetchSafeRemoteAsset(
+    startUrl: string,
+    opts: { allowDocs: boolean; maxVideoBytes: number; timeoutMs: number; accept: string }
+  ): Promise<
+    | { ok: true; buffer: Buffer; contentType: string; finalUrl: string }
+    | { ok: false; status: number; error: string }
+  > {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+    let currentUrl = startUrl;
+
+    try {
+      for (let hop = 0; hop < 6; hop += 1) {
+        const check = validatePublicCampaignUrl(currentUrl);
+        if (!check.ok || !check.normalized) {
+          return { ok: false, status: 400, error: 'Blocked redirect destination.' };
+        }
+
+        const upstream = await fetch(check.normalized, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'ClipFlow/1.0 (+campaign-media-loader)',
+            Accept: opts.accept,
+          },
+        });
+
+        if (upstream.status >= 300 && upstream.status < 400) {
+          const location = upstream.headers.get('location');
+          if (!location) {
+            return { ok: false, status: 502, error: 'Invalid redirect from remote host.' };
+          }
+          currentUrl = new URL(location, check.normalized).toString();
+          continue;
+        }
+
+        if (!upstream.ok) {
+          return { ok: false, status: 502, error: `Remote media host returned HTTP ${upstream.status}.` };
+        }
+
+        let rawContentType = (upstream.headers.get('content-type') ?? '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const isGenericBinary = GENERIC_BINARY_TYPES.has(rawContentType);
+        const trustedBinaryHost = isTrustedBinaryHost(check.normalized);
+
+        if (isGenericBinary) {
+          const inferred =
+            inferSafeMediaMimeFromContentDisposition(upstream.headers.get('content-disposition')) ??
+            inferSafeMediaMimeFromUrl(check.normalized) ??
+            inferSafeMediaMimeFromUrl(startUrl);
+          if (inferred) {
+            rawContentType = inferred;
+          }
+        }
+
+        let isImage = ALLOWED_PROXY_IMAGE_TYPES.has(rawContentType);
+        let isVideo = ALLOWED_PROXY_VIDEO_TYPES.has(rawContentType);
+        let isDocOrZip = opts.allowDocs && ALLOWED_DOWNLOAD_DOC_TYPES.has(rawContentType);
+        const canSniffMagic =
+          isGenericBinary && !isImage && !isVideo && !isDocOrZip && (trustedBinaryHost || !opts.allowDocs);
+        const isTrustedBin = opts.allowDocs && isGenericBinary && trustedBinaryHost;
+
+        if (!isImage && !isVideo && !isDocOrZip && !isTrustedBin && !canSniffMagic) {
+          return {
+            ok: false,
+            status: 415,
+            error:
+              rawContentType === 'text/html'
+                ? 'This link returned a webpage (it may require login or confirmation). Open it directly to download.'
+                : `Unsupported media type (${rawContentType || 'unknown'}) for automatic download.`,
+          };
+        }
+
+        const maxBytes = isVideo || isTrustedBin || canSniffMagic || rawContentType.includes('zip')
+          ? opts.maxVideoBytes
+          : isDocOrZip
+            ? 10 * 1024 * 1024
+            : 5 * 1024 * 1024;
+        const declaredLength = Number(upstream.headers.get('content-length') ?? '0');
+        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+          return {
+            ok: false,
+            status: 413,
+            error: `Reference file exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit. Open the link directly to download.`,
+          };
+        }
+
+        if (!upstream.body) {
+          return { ok: false, status: 502, error: 'Empty media response.' };
+        }
+
+        const reader = upstream.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return {
+              ok: false,
+              status: 413,
+              error: `Reference file exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit. Open the link directly to download.`,
+            };
+          }
+          chunks.push(value);
+        }
+
+        const buffer = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+
+        // Re-check generic binary responses (e.g., Dropbox application/binary) using file signatures
+        if (isGenericBinary && !isImage && !isVideo && !isDocOrZip) {
+          const sniffed = inferSafeMediaMimeFromMagicBytes(buffer);
+          if (sniffed) {
+            rawContentType = sniffed;
+            isImage = ALLOWED_PROXY_IMAGE_TYPES.has(rawContentType);
+            isVideo = ALLOWED_PROXY_VIDEO_TYPES.has(rawContentType);
+            isDocOrZip = opts.allowDocs && ALLOWED_DOWNLOAD_DOC_TYPES.has(rawContentType);
+          } else if (isTrustedBin) {
+            rawContentType = 'application/octet-stream';
+          }
+        }
+
+        if (!isImage && !isVideo && !isDocOrZip && !isTrustedBin) {
+          return {
+            ok: false,
+            status: 415,
+            error: 'Unsupported media type for automatic download. Open the link directly to save it.',
+          };
+        }
+
+        return {
+          ok: true,
+          buffer,
+          contentType: rawContentType === 'image/jpg' ? 'image/jpeg' : rawContentType,
+          finalUrl: check.normalized,
+        };
+      }
+
+      return { ok: false, status: 502, error: 'Too many redirects while fetching media.' };
+    } catch {
+      return { ok: false, status: 502, error: 'Unable to fetch remote reference media.' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  app.get('/api/proxy-reference-media', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const initialCheck = validatePublicCampaignUrl(rawUrl);
+    if (!initialCheck.ok || !initialCheck.normalized) {
+      res.status(400).json({ error: initialCheck.reason || 'Invalid reference media URL.' });
+      return;
+    }
+
+    const fetchTarget = resolveDirectDownloadUrl(initialCheck.normalized) ?? initialCheck.normalized;
+    const result = await fetchSafeRemoteAsset(fetchTarget, {
+      allowDocs: false,
+      maxVideoBytes: 25 * 1024 * 1024,
+      timeoutMs: 15000,
+      accept: 'image/avif,image/webp,image/png,image/jpeg,image/gif,video/mp4,video/webm,video/quicktime,video/*;q=0.8',
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.status(200).send(result.buffer);
+  });
+
+  app.get('/api/download-reference-media', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const rawTitle = typeof req.query.title === 'string' ? req.query.title.trim() : '';
+    const initialCheck = validatePublicCampaignUrl(rawUrl);
+    if (!initialCheck.ok || !initialCheck.normalized) {
+      res.status(400).json({ error: initialCheck.reason || 'Invalid reference URL.' });
+      return;
+    }
+
+    const downloadTarget = resolveDirectDownloadUrl(initialCheck.normalized);
+    if (!downloadTarget) {
+      res.status(422).json({
+        error: 'This link points to a folder or streaming page. Open it directly to download the footage.',
       });
       return;
     }
 
+    const result = await fetchSafeRemoteAsset(downloadTarget, {
+      allowDocs: true,
+      maxVideoBytes: 25 * 1024 * 1024,
+      timeoutMs: 12000,
+      accept: 'video/mp4,video/webm,video/quicktime,application/pdf,application/zip,image/*,*/*;q=0.5',
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    const safeFilename = sanitizeDownloadFilename(
+      rawTitle || 'clipflow-footage',
+      result.contentType,
+      result.finalUrl
+    );
+    const asciiFallback = safeFilename.replace(/[^\x20-\x7E]/g, '_') || 'clipflow-footage.bin';
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(safeFilename)}`
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.status(200).send(result.buffer);
+  });
+
+  app.post('/api/inspect-campaign', async (req, res) => {
     const body = req.body ?? {};
     const urlCheck = validatePublicCampaignUrl(typeof body.url === 'string' ? body.url : '');
     if (!urlCheck.ok || !urlCheck.normalized) {
@@ -1183,6 +1448,24 @@ ${transcript}`;
     }
     const rulesText =
       typeof body.rulesText === 'string' ? body.rulesText.trim().slice(0, 15000) : '';
+    const rulesRefs = rulesText
+      ? extractReferenceMaterialsFromText(rulesText, urlCheck.normalized)
+      : [];
+    const pageHtmlPromise = fetchPublicPageHtml(urlCheck.normalized);
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      const pageHtml = await pageHtmlPromise;
+      const htmlRefs = pageHtml
+        ? extractReferenceMaterialsFromHtml(pageHtml, urlCheck.normalized)
+        : [];
+      const referenceMaterials = mergeReferenceMaterials(htmlRefs, rulesRefs);
+      res.status(503).json({
+        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Secrets to enable campaign inspection.',
+        referenceMaterials,
+      });
+      return;
+    }
 
     const systemInstruction = `You inspect Content Rewards, Whop, or podcast repost campaign pages and pasted campaign rules for ClipFlow (a respectful, neutral Instagram Reels studio).
 Respond ONLY with a valid JSON object (no prose, no markdown fences) using this exact structure:
@@ -1199,18 +1482,21 @@ Respond ONLY with a valid JSON object (no prose, no markdown fences) using this 
   "suggestedTopics": [
     { "label": "short 2-4 word topic name matching this campaign", "labelAr": "Arabic label", "tag": "#topic_short_slug" }
   ],
+  "referenceMaterials": [
+    { "url": "https://...", "kind": "doc" | "video" | "image", "title": "short label e.g. Brand Guidelines Doc, Raw Footage Folder, Logo Pack", "isSourceFootage": true or false }
+  ],
   "checks": [
     { "label": "short check name", "status": "pass" | "warn" | "fail", "detail": "concise reason" }
   ]
 }
-Include 2-4 suggestedTopics specific to this campaign's subject matter and 4-6 checks covering: Repost permission, Vertical 9:16 format, Captions/watermark rules, Neutrality / no mocking policy, and Submission window/CPM.`;
+Include 2-4 suggestedTopics specific to this campaign's subject matter, any public referenceMaterials (Google Docs, Drive folders, Notion briefs, Dropbox/Figma/PDF docs, source videos/footage, or brand logos/images/overlays) found on the page or in the rules text — setting "isSourceFootage": true on any link labelled as required source footage, raw clips, b-roll pack, or provided footage — and 4-6 checks covering: Repost permission, Vertical 9:16 format, Captions/watermark rules, Neutrality / no mocking policy, and Submission window/CPM.`;
 
     const promptParts = [`Campaign URL: ${urlCheck.normalized}`];
     if (rulesText) {
       promptParts.push(`Pasted campaign rules / description:\n${rulesText}`);
     } else {
       promptParts.push(
-        'Fetch the campaign URL using url_context and extract the exact title, repost license, CPM, submission window, hashtags, banned content rules, and compliance checks. If the page requires login or cannot be read, set urlAccessible to false and permission to false and explain that rules should be pasted.'
+        'Fetch the campaign URL using url_context and extract the exact title, repost license, CPM, submission window, hashtags, banned content rules, any linked referenceMaterials (docs, videos, images), and compliance checks. If the page requires login or cannot be read, set urlAccessible to false and permission to false and explain that rules should be pasted.'
       );
     }
 
@@ -1335,6 +1621,31 @@ Include 2-4 suggestedTopics specific to this campaign's subject matter and 4-6 c
         })
         .filter((t): t is { label: string; labelAr: string; tag: string } => Boolean(t));
 
+      const pageHtml = await pageHtmlPromise;
+      const htmlRefs = pageHtml
+        ? extractReferenceMaterialsFromHtml(pageHtml, urlCheck.normalized)
+        : [];
+      const rawAiRefs = Array.isArray(parsed.referenceMaterials) ? parsed.referenceMaterials : [];
+      const aiRefs = sanitizeReferenceMaterials(
+        rawAiRefs
+          .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+          .map((r) => ({ ...r, source: 'ai' })),
+        urlCheck.normalized
+      );
+      const referenceMaterials = mergeReferenceMaterials(htmlRefs, rulesRefs, aiRefs);
+
+      if (referenceMaterials.length > 0 && !checks.some((c) => /reference/i.test(c.label))) {
+        const footageCount = referenceMaterials.filter((r) => r.isSourceFootage).length;
+        checks.push({
+          label: 'Reference materials',
+          status: footageCount > 0 ? 'warn' : 'pass',
+          detail:
+            footageCount > 0
+              ? `Found ${summarizeReferenceMaterials(referenceMaterials)} (${footageCount} marked as required source footage).`
+              : `Found ${summarizeReferenceMaterials(referenceMaterials)} ready to open or attach.`,
+        });
+      }
+
       res.json({
         title,
         url: urlCheck.normalized,
@@ -1347,13 +1658,19 @@ Include 2-4 suggestedTopics specific to this campaign's subject matter and 4-6 c
         rulesSummary,
         urlAccessible,
         suggestedTopics,
+        referenceMaterials,
         checkedAt: new Date().toISOString(),
         checks,
       });
     } catch (err: unknown) {
+      const pageHtml = await pageHtmlPromise.catch(() => null);
+      const htmlRefs = pageHtml
+        ? extractReferenceMaterialsFromHtml(pageHtml, urlCheck.normalized)
+        : [];
+      const referenceMaterials = mergeReferenceMaterials(htmlRefs, rulesRefs);
       const message =
         err instanceof Error ? err.message : 'Unable to inspect campaign link right now.';
-      res.status(mapGeminiErrorStatus(message)).json({ error: message });
+      res.status(mapGeminiErrorStatus(message)).json({ error: message, referenceMaterials });
     }
   });
 
@@ -2325,14 +2642,25 @@ Design a cohesive 9:16 animated background visual plan JSON.`;
       }
     }
 
-    const fallback = buildAutoSourceFromLink(cleanUrl, '', {
-      title: ytTitle,
-      author: ytAuthor,
-    });
+    const pageHtmlPromise = isYouTube ? Promise.resolve(null) : fetchPublicPageHtml(cleanUrl);
+    const ytRefs = isYouTube
+      ? sanitizeReferenceMaterials([{ url: cleanUrl, kind: 'video', title: ytTitle || 'Source video', source: 'page' }])
+      : [];
+
+    const buildFallbackWithRefs = async () => {
+      const pageHtml = await pageHtmlPromise;
+      const htmlRefs = pageHtml ? extractReferenceMaterialsFromHtml(pageHtml, cleanUrl) : [];
+      const referenceMaterials = mergeReferenceMaterials(ytRefs, htmlRefs);
+      return buildAutoSourceFromLink(cleanUrl, '', {
+        title: ytTitle,
+        author: ytAuthor,
+        referenceMaterials,
+      });
+    };
 
     const ai = getGeminiClient();
     if (!ai || isGeminiHeliumCoolingDown()) {
-      res.json(fallback);
+      res.json(await buildFallbackWithRefs());
       return;
     }
 
@@ -2363,10 +2691,12 @@ If you cannot verify explicit repost permission, set permission to false and lic
 
       const parsed = extractJsonObject(interaction.output_text?.trim() ?? '');
       if (!parsed) {
-        res.json(fallback);
+        res.json(await buildFallbackWithRefs());
         return;
       }
 
+      const pageHtml = await pageHtmlPromise;
+      const htmlRefs = pageHtml ? extractReferenceMaterialsFromHtml(pageHtml, cleanUrl) : [];
       const aiLicense = typeof parsed.license === 'string' ? parsed.license.trim().slice(0, 160) : '';
       const aiPermission = Boolean(parsed.permission) && aiLicense.length > 0;
       const result = buildAutoSourceFromLink(cleanUrl, '', {
@@ -2379,6 +2709,7 @@ If you cannot verify explicit repost permission, set permission to false and lic
           typeof parsed.rulesSummary === 'string' && parsed.rulesSummary.trim()
             ? parsed.rulesSummary.trim().slice(0, 260)
             : undefined,
+        referenceMaterials: mergeReferenceMaterials(ytRefs, htmlRefs),
       });
 
       if (Array.isArray(parsed.suggestedTopics) && parsed.suggestedTopics.length > 0) {
@@ -2408,7 +2739,7 @@ If you cannot verify explicit repost permission, set permission to false and lic
       res.json(result);
     } catch (err: unknown) {
       if (err instanceof Error) markGeminiHeliumCooldown(err.message);
-      res.json(fallback);
+      res.json(await buildFallbackWithRefs());
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
@@ -2714,6 +3045,34 @@ Rules: NEVER declare a winner, mock either side, or use clickbait. ${langRule}`,
       ])
     );
   });
+
+  app.use(
+    (
+      err: { status?: number; statusCode?: number; type?: string; message?: string },
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (req.path.startsWith('/api/')) {
+        const status = err?.status ?? err?.statusCode;
+        if (err?.type === 'entity.too.large' || status === 413) {
+          res.status(413).json({
+            error: 'Request payload is too large. Reduce the file or audio size and try again.',
+          });
+          return;
+        }
+        if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && status === 400)) {
+          res.status(400).json({ error: 'Invalid JSON request body.' });
+          return;
+        }
+      }
+      next(err);
+    }
+  );
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

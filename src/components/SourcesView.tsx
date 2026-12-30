@@ -6,8 +6,12 @@ import {
   Download,
   Film,
   GalleryHorizontalEnd,
+  Gauge,
+  Globe,
+  ImagePlus,
   Link2,
   Loader2,
+  Paperclip,
   Pencil,
   Plus,
   Search,
@@ -15,8 +19,15 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type { ClipItem, CustomTopic, SourceItem, SourceStatus } from '../types/clipflow';
+import {
+  type AiDecisionVerdict,
+  type RankedMatch,
+  stripDataUrlPrefix,
+  validateMediaQueryFile,
+} from '../utils/aiHelpers';
 import {
   type AutoSourceLinkResult,
   buildAutoSourceFromLink,
@@ -30,7 +41,9 @@ import {
 } from '../utils/sourceCategories';
 import { summarizeSourceSubject } from '../utils/slideshow';
 import { downloadJson, readJsonFile } from '../utils/storage';
+import { AiDecisionBadge } from './AiDecisionBadge';
 import { CampaignImportModal } from './CampaignImportModal';
+import { SearchGroundingPanel } from './SearchGroundingPanel';
 
 interface SourcesViewProps {
   sources: SourceItem[];
@@ -40,6 +53,7 @@ interface SourcesViewProps {
   onChangeSources: (sources: SourceItem[]) => void;
   onFindMomentsForSource: (sourceId: string) => void;
   onGenerateVideoForSource?: (source: SourceItem) => void;
+  onSaveAndBuildFromMedia?: (source: SourceItem) => void;
   onOpenSlideshowForSource?: (source: SourceItem) => void;
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
 }
@@ -52,6 +66,7 @@ export function SourcesView({
   onChangeSources,
   onFindMomentsForSource,
   onGenerateVideoForSource,
+  onSaveAndBuildFromMedia,
   onOpenSlideshowForSource,
   onNotify,
 }: SourcesViewProps) {
@@ -73,8 +88,16 @@ export function SourcesView({
   const [proofInput, setProofInput] = useState('');
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [inspectingSource, setInspectingSource] = useState<SourceItem | null>(null);
+  const [showWebSearch, setShowWebSearch] = useState(false);
+  const [smartMatchActive, setSmartMatchActive] = useState(false);
+  const [smartMatching, setSmartMatching] = useState(false);
+  const [smartMatchScores, setSmartMatchScores] = useState<Record<string, number> | null>(null);
+  const [smartMatchLabel, setSmartMatchLabel] = useState<string | null>(null);
+  const [decisionBySource, setDecisionBySource] = useState<Record<string, AiDecisionVerdict>>({});
+  const [scoringSourceId, setScoringSourceId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const matchMediaInputRef = useRef<HTMLInputElement>(null);
 
   const clipCountBySource = useMemo(() => {
     const map = new Map<string, number>();
@@ -105,6 +128,7 @@ export function SourcesView({
       if (statusFilter !== 'all' && statusFilter !== 'blocked' && s.status !== statusFilter) {
         return false;
       }
+      if (smartMatchScores) return true;
       if (!q) return true;
       return (
         s.title.toLowerCase().includes(q) ||
@@ -114,8 +138,139 @@ export function SourcesView({
         cat.includes(q)
       );
     });
+    if (smartMatchScores) {
+      return [...matched].sort(
+        (a, b) => (smartMatchScores[b.id] ?? -1) - (smartMatchScores[a.id] ?? -1)
+      );
+    }
     return sortSourcesByCategory(matched, clipCountBySource);
-  }, [sources, search, categoryFilter, statusFilter, clipCountBySource]);
+  }, [sources, search, categoryFilter, statusFilter, clipCountBySource, smartMatchScores]);
+
+  async function runSemanticMatch(options: {
+    queryText?: string;
+    queryMediaBase64?: string;
+    queryMediaMimeType?: string;
+    queryMediaFilename?: string;
+    label: string;
+  }) {
+    if (sources.length === 0) {
+      onNotify(isAr ? 'أضف مصدراً واحداً على الأقل أولاً.' : 'Add at least one source first.', 'info');
+      return;
+    }
+    setSmartMatching(true);
+    try {
+      const candidates = sources.slice(0, 50).map((s) => ({
+        id: s.id,
+        text: [
+          s.title,
+          s.license,
+          s.campaignRules?.rulesSummary ?? '',
+          (s.campaignRules?.requiredHashtags ?? []).join(' '),
+          classifySourceCategory(s),
+        ]
+          .filter(Boolean)
+          .join(' — '),
+      }));
+      const res = await fetch('/api/ai/semantic-match', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          queryText: options.queryText,
+          queryMediaBase64: options.queryMediaBase64,
+          queryMediaMimeType: options.queryMediaMimeType,
+          queryMediaFilename: options.queryMediaFilename,
+          candidates,
+          topK: candidates.length,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        matches?: RankedMatch[];
+        error?: string;
+      };
+      if (!res.ok || !Array.isArray(payload.matches)) {
+        throw new Error(payload.error || `Smart match failed (HTTP ${res.status}).`);
+      }
+      const nextMap: Record<string, number> = {};
+      for (const m of payload.matches) nextMap[m.id] = m.percent;
+      setSmartMatchScores(nextMap);
+      setSmartMatchLabel(options.label);
+      setSmartMatchActive(true);
+      onNotify(
+        isAr
+          ? `تم ترتيب ${payload.matches.length} مصادر حسب التشابه الدلالي.`
+          : `Ranked ${payload.matches.length} sources by semantic match.`,
+        'success'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Smart match failed.', 'error');
+    } finally {
+      setSmartMatching(false);
+    }
+  }
+
+  async function handleMatchMediaFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const valid = validateMediaQueryFile(file.name, file.type, file.size);
+    if (!valid.ok) {
+      onNotify(valid.error || 'Unsupported file.', 'error');
+      return;
+    }
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(new Error('Could not read file.'));
+      reader.readAsDataURL(file);
+    }).catch(() => '');
+    if (!dataUrl) {
+      onNotify('Could not read the selected file.', 'error');
+      return;
+    }
+    await runSemanticMatch({
+      queryMediaBase64: stripDataUrlPrefix(dataUrl),
+      queryMediaMimeType: valid.mimeType,
+      queryMediaFilename: file.name,
+      label: file.name,
+    });
+  }
+
+  async function handleScoreSource(item: SourceItem) {
+    setScoringSourceId(item.id);
+    try {
+      const refs = item.campaignRules?.referenceMaterials ?? [];
+      const res = await fetch('/api/ai/decide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: classifySourceCategory(item) === 'campaign' ? 'campaign' : 'source',
+          title: item.title,
+          license: item.license,
+          rulesSummary: item.campaignRules?.rulesSummary ?? '',
+          url: item.url,
+          hasVideo: refs.some((r) => r.kind === 'video'),
+          hasImages: refs.some((r) => r.kind === 'image'),
+          permissionFlag: item.permission,
+        }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        verdict?: AiDecisionVerdict;
+        error?: string;
+      };
+      if (!res.ok || !payload.verdict) {
+        throw new Error(payload.error || `Scoring failed (HTTP ${res.status}).`);
+      }
+      setDecisionBySource((prev) => ({ ...prev, [item.id]: payload.verdict! }));
+      onNotify(
+        `Scored "${item.title}": ${payload.verdict.summaryBadge} — ${payload.verdict.workflowLabel}`,
+        'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Decision AI scoring failed.', 'error');
+    } finally {
+      setScoringSourceId(null);
+    }
+  }
 
   function resetForm() {
     setEditingId(null);
@@ -592,6 +747,18 @@ export function SourcesView({
                         <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#15171A] border border-neutral-200 dark:border-neutral-700 text-[10px] font-mono">
                           status: {pendingAutoSource.status}
                         </span>
+                        {(pendingAutoSource.campaignRules.referenceMaterials?.length ?? 0) > 0 && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white dark:bg-[#15171A] border border-neutral-200 dark:border-neutral-700 text-[10px] font-mono">
+                            <Paperclip className="w-2.5 h-2.5" aria-hidden="true" />
+                            {pendingAutoSource.campaignRules.referenceMaterials!.length} ref
+                            {pendingAutoSource.campaignRules.referenceMaterials!.length === 1 ? '' : 's'}
+                          </span>
+                        )}
+                        {pendingAutoSource.campaignRules.referenceMaterials?.some((r) => r.isSourceFootage) && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[10px] font-semibold">
+                            Source footage req
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -641,16 +808,104 @@ export function SourcesView({
       {/* Search & Filter Toolbar */}
       <div className="flex flex-col gap-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="relative w-full sm:max-w-xs">
-            <Search className="w-4 h-4 text-neutral-400 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto flex-1">
+            <div className="relative w-full sm:max-w-xs">
+              <Search className="w-4 h-4 text-neutral-400 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  if (smartMatchScores && !e.target.value.trim()) {
+                    setSmartMatchScores(null);
+                    setSmartMatchLabel(null);
+                    setSmartMatchActive(false);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && e.shiftKey && search.trim()) {
+                    e.preventDefault();
+                    void runSemanticMatch({ queryText: search.trim(), label: search.trim() });
+                  }
+                }}
+                placeholder={copy.searchSourcesPlaceholder}
+                aria-label={copy.searchSourcesPlaceholder}
+                className="w-full ps-9 pe-3 py-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#15171A] text-sm text-neutral-900 dark:text-neutral-100"
+              />
+            </div>
+
             <input
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={copy.searchSourcesPlaceholder}
-              aria-label={copy.searchSourcesPlaceholder}
-              className="w-full ps-9 pe-3 py-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#15171A] text-sm text-neutral-900 dark:text-neutral-100"
+              ref={matchMediaInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,audio/mpeg,audio/wav,audio/ogg,audio/mp4,.png,.jpg,.jpeg,.webp,.mp3,.wav,.m4a,.ogg"
+              onChange={handleMatchMediaFile}
+              className="hidden"
             />
+            <button
+              type="button"
+              disabled={smartMatching}
+              onClick={() => {
+                if (search.trim()) {
+                  void runSemanticMatch({ queryText: search.trim(), label: search.trim() });
+                } else {
+                  onNotify(
+                    isAr
+                      ? 'اكتب وصفاً في خانة البحث أو ارفع صورة/صوت للمطابقة الذكية.'
+                      : 'Type a phrase in Search or attach an image/audio file to match by meaning.',
+                    'info'
+                  );
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-60 ${
+                smartMatchActive
+                  ? 'border-[#E8590C] bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C]'
+                  : 'border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800'
+              }`}
+            >
+              {smartMatching ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+              )}
+              {isAr ? 'مطابقة ذكية' : 'Smart Match'}
+            </button>
+            <button
+              type="button"
+              disabled={smartMatching}
+              onClick={() => matchMediaInputRef.current?.click()}
+              title={isAr ? 'مطابقة بصورة أو مقطع صوتي' : 'Match sources using an image or audio clip'}
+              aria-label={isAr ? 'مطابقة بصورة أو صوت' : 'Match sources using image or audio'}
+              className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#15171A] text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800 cursor-pointer disabled:opacity-60"
+            >
+              <ImagePlus className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+              <span className="hidden md:inline">{isAr ? 'بملف' : 'Media'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowWebSearch((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                showWebSearch
+                  ? 'border-[#E8590C] bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C]'
+                  : 'border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#15171A] text-neutral-700 dark:text-neutral-200 hover:bg-neutral-50 dark:hover:bg-neutral-800'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
+              {isAr ? 'بحث Google' : 'Web Check'}
+            </button>
+            {smartMatchScores && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSmartMatchScores(null);
+                  setSmartMatchLabel(null);
+                  setSmartMatchActive(false);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-neutral-100 dark:bg-neutral-800 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-3 h-3" aria-hidden="true" />
+                {isAr ? 'إلغاء الترتيب' : 'Clear match'}: {smartMatchLabel}
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-900 overflow-x-auto">
@@ -721,6 +976,13 @@ export function SourcesView({
               : 'Auto-sorted: Debates use available videos to find moments · Campaigns without video generate one with AI.'}
           </p>
         </div>
+        {showWebSearch && (
+          <SearchGroundingPanel
+            initialQuery={search.trim()}
+            isAr={isAr}
+            onClose={() => setShowWebSearch(false)}
+          />
+        )}
       </div>
 
       {/* Sources Table */}
@@ -749,7 +1011,8 @@ export function SourcesView({
                   const workflow = resolveSourceWorkflowAction(item, clipCount);
                   const prevCat =
                     idx > 0 ? classifySourceCategory(filteredSources[idx - 1]) : null;
-                  const showGroupHeader = categoryFilter === 'all' && workflow.category !== prevCat;
+                  const showGroupHeader =
+                    !smartMatchScores && categoryFilter === 'all' && workflow.category !== prevCat;
                   const groupCount = filteredSources.filter(
                     (s) => classifySourceCategory(s) === workflow.category
                   ).length;
@@ -768,8 +1031,8 @@ export function SourcesView({
                               ? `نقاشات (${groupCount}) — استخدام الفيديوهات المتاحة لاستخراج اللحظات`
                               : `Debates (${groupCount}) — Use available videos to find moments`
                             : isAr
-                              ? `حملات (${groupCount}) — توليد فيديو عند عدم وجود فيديو`
-                              : `Campaigns (${groupCount}) — Generate video when none is available`}
+                              ? `حملات (${groupCount}) — استخدام الوسائط المتاحة أو توليد فيديو عند عدم وجودها`
+                              : `Campaigns (${groupCount}) — Use fetched media when available, or AI otherwise`}
                         </td>
                       </tr>
                     );
@@ -845,6 +1108,21 @@ export function SourcesView({
                             </span>
                           )
                         )}
+                        {(smartMatchScores?.[item.id] !== undefined || decisionBySource[item.id]) && (
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                            {smartMatchScores?.[item.id] !== undefined && (
+                              <span
+                                dir="ltr"
+                                className="inline-flex items-center px-1.5 py-0.5 rounded bg-[#E8590C]/10 border border-[#E8590C]/30 text-[#C2410C] dark:text-[#FB923C] text-[10px] font-mono font-semibold"
+                              >
+                                {smartMatchScores[item.id]}% match
+                              </span>
+                            )}
+                            {decisionBySource[item.id] && (
+                              <AiDecisionBadge verdict={decisionBySource[item.id]} isAr={isAr} compact />
+                            )}
+                          </div>
+                        )}
                       </td>
 
                     <td className="px-4 py-3.5 max-w-[240px]">
@@ -863,6 +1141,12 @@ export function SourcesView({
                           <ShieldCheck className="w-3 h-3" aria-hidden="true" />
                           {item.campaignRules.checks.length} checks
                           {item.campaignRules.cpmUsd ? ` · $${item.campaignRules.cpmUsd.toFixed(2)} CPM` : ''}
+                          {(item.campaignRules.referenceMaterials?.length ?? 0) > 0
+                            ? ` · ${item.campaignRules.referenceMaterials!.length} ref${item.campaignRules.referenceMaterials!.length === 1 ? '' : 's'}`
+                            : ''}
+                          {item.campaignRules.referenceMaterials?.some((r) => r.isSourceFootage)
+                            ? ' · footage req'
+                            : ''}
                         </button>
                       )}
                       {(() => {
@@ -926,6 +1210,20 @@ export function SourcesView({
                       <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
+                          onClick={() => void handleScoreSource(item)}
+                          disabled={scoringSourceId === item.id}
+                          aria-label={`AI score ${item.title}`}
+                          title={isAr ? 'تقييم المصدر بالذكاء الاصطناعي' : 'Score source with Decision AI'}
+                          className="p-1.5 rounded-lg text-neutral-500 hover:text-[#E8590C] hover:bg-[#E8590C]/10 disabled:opacity-50 cursor-pointer"
+                        >
+                          {scoringSourceId === item.id ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Gauge className="w-4 h-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => {
                             setInspectingSource(item);
                             setCampaignModalOpen(true);
@@ -941,7 +1239,15 @@ export function SourcesView({
                             type="button"
                             onClick={() => onOpenSlideshowForSource(item)}
                             aria-label={`Create slideshow for ${item.title}`}
-                            title={isAr ? 'مولّد السلايدشو 9:16' : 'Generate 9:16 slideshow'}
+                            title={
+                              workflow.hasReferenceMedia
+                                ? isAr
+                                  ? 'بناء سلايدشو من صور الحملة (بدون AI)'
+                                  : 'Build slideshow from campaign media (no AI)'
+                                : isAr
+                                  ? 'مولّد السلايدشو 9:16'
+                                  : 'Generate 9:16 slideshow'
+                            }
                             className="p-1.5 rounded-lg text-neutral-500 hover:text-[#E8590C] hover:bg-[#E8590C]/10 cursor-pointer"
                           >
                             <GalleryHorizontalEnd className="w-4 h-4" />
@@ -952,19 +1258,41 @@ export function SourcesView({
                             <button
                               type="button"
                               onClick={() => onGenerateVideoForSource(item)}
-                              aria-label={`Generate AI video for ${item.title}`}
+                              aria-label={
+                                workflow.hasReferenceMedia
+                                  ? `Build video from media for ${item.title}`
+                                  : `Generate AI video for ${item.title}`
+                              }
                               title={isAr ? workflow.reasonAr : workflow.reason}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#E8590C] hover:bg-[#D04E09] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer"
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer ${
+                                workflow.hasReferenceMedia
+                                  ? 'bg-emerald-700 hover:bg-emerald-800'
+                                  : 'bg-[#E8590C] hover:bg-[#D04E09]'
+                              }`}
                             >
                               <Film className="w-3 h-3" aria-hidden="true" />
-                              {copy.aiVideo}
+                              {workflow.hasReferenceMedia
+                                ? isAr
+                                  ? 'من الوسائط'
+                                  : 'Build from Media'
+                                : copy.aiVideo}
                             </button>
                           ) : (
                             <button
                               type="button"
                               onClick={() => onGenerateVideoForSource(item)}
-                              aria-label={`Generate AI video for ${item.title}`}
-                              title={copy.generateAiVideo}
+                              aria-label={
+                                workflow.hasReferenceMedia
+                                  ? `Build video from media for ${item.title}`
+                                  : `Generate AI video for ${item.title}`
+                              }
+                              title={
+                                workflow.hasReferenceMedia
+                                  ? isAr
+                                    ? 'بناء فيديو من وسائط الحملة'
+                                    : 'Build video from campaign media'
+                                  : copy.generateAiVideo
+                              }
                               className="p-1.5 rounded-lg text-neutral-500 hover:text-[#E8590C] hover:bg-[#E8590C]/10 cursor-pointer"
                             >
                               <Film className="w-4 h-4" />
@@ -1032,6 +1360,7 @@ export function SourcesView({
           }}
           onSaveSource={handleSaveCampaignSource}
           onOpenVideoGenerator={onGenerateVideoForSource}
+          onSaveAndBuildFromMedia={onSaveAndBuildFromMedia}
           onNotify={onNotify}
         />
       )}

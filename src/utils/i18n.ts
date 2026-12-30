@@ -149,6 +149,7 @@ export interface CopyBundle {
   swipeApprove: string;
   swipeReject: string;
   swipeHint: string;
+  quickShare: string;
 }
 
 const EN: CopyBundle = {
@@ -300,6 +301,7 @@ const EN: CopyBundle = {
   swipeApprove: 'Approve',
   swipeReject: 'Reject',
   swipeHint: 'Swipe right to approve · left to reject',
+  quickShare: 'Quick share',
 };
 
 const AR: CopyBundle = {
@@ -451,6 +453,7 @@ const AR: CopyBundle = {
   swipeApprove: 'اعتماد',
   swipeReject: 'رفض',
   swipeHint: 'اسحب لليمين للاعتماد · لليسار للرفض',
+  quickShare: 'مشاركة سريعة',
 };
 
 const BILINGUAL: CopyBundle = {
@@ -486,6 +489,7 @@ const BILINGUAL: CopyBundle = {
   swipeApprove: 'Approve · اعتماد',
   swipeReject: 'Reject · رفض',
   swipeHint: 'Swipe right to approve · اسحب للاعتماد',
+  quickShare: 'Share · مشاركة',
 };
 
 export function getCopy(lang: UiLanguage): CopyBundle {

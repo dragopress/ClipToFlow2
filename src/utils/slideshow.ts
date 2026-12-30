@@ -119,6 +119,7 @@ export interface SlideshowSlide {
   body: string;
   durationSec: number;
   footerNote?: string;
+  imageUrl?: string;
 }
 
 export interface SlideshowDeck {
@@ -128,7 +129,7 @@ export interface SlideshowDeck {
   slides: SlideshowSlide[];
   caption: string;
   hashtags: string[];
-  source: 'ai' | 'offline';
+  source: 'ai' | 'offline' | 'media';
 }
 
 export interface SourceSubjectSummary {
@@ -736,4 +737,61 @@ export function buildSourceCaptionExcerpt(
   }
   return `${subject.coreQuestion} ${coreInfo.sideA} ${coreInfo.sideB}`.trim();
 }
+
+export interface BuildMediaSlideshowInput {
+  source: Pick<SourceItem, 'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category'> | null | undefined;
+  campaignTopics?: CustomTopic[];
+  topicFocus?: ThemePreference;
+  language?: 'en' | 'ar' | 'both';
+  slideCount?: number;
+  themeId?: SlideshowThemeId;
+  images: Array<{ url: string; title: string }>;
+  videos?: Array<{ url: string; title: string }>;
+}
+
+/**
+ * Builds a complete neutral 9:16 slideshow directly from fetched campaign images/videos
+ * and source rules — zero AI API calls required. Each slide receives a distinct campaign image
+ * when multiple photos are available.
+ */
+export function buildMediaFirstSlideshowDeck(input: BuildMediaSlideshowInput): SlideshowDeck {
+  const base = buildOfflineSlideshowDeck({
+    source: input.source,
+    campaignTopics: input.campaignTopics,
+    topicFocus: input.topicFocus,
+    language: input.language,
+    slideCount: input.slideCount,
+    themeId: input.themeId,
+  });
+
+  const usableImages = (input.images ?? []).filter((img) => Boolean(img?.url));
+  const usableVideos = (input.videos ?? []).filter((vid) => Boolean(vid?.url));
+  const isAr = input.language === 'ar';
+
+  const slides = base.slides.map((slide, idx) => {
+    const img = usableImages.length > 0 ? usableImages[idx % usableImages.length] : undefined;
+    const vid =
+      !img && usableVideos.length > 0 ? usableVideos[idx % usableVideos.length] : undefined;
+
+    let footerNote = slide.footerNote;
+    if (img && img.title && img.title.length <= 46 && !/^https?:\/\//i.test(img.title)) {
+      footerNote = isAr ? `صورة الحملة: ${img.title}` : `Campaign photo: ${img.title}`;
+    } else if (vid && vid.title && vid.title.length <= 46) {
+      footerNote = isAr ? `فيديو المصدر: ${vid.title}` : `Source video: ${vid.title}`;
+    }
+
+    return {
+      ...slide,
+      ...(img ? { imageUrl: img.url } : {}),
+      ...(footerNote ? { footerNote } : {}),
+    };
+  });
+
+  return {
+    ...base,
+    slides,
+    source: usableImages.length > 0 || usableVideos.length > 0 ? 'media' : base.source,
+  };
+}
+
 

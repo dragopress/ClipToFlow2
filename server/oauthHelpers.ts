@@ -64,7 +64,8 @@ export const OAUTH_PROVIDERS: Record<OAuthProviderId, OAuthProviderSpec> = {
     label: 'YouTube',
     authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
     tokenUrl: 'https://oauth2.googleapis.com/token',
-    scope: 'https://www.googleapis.com/auth/youtube.readonly openid profile',
+    scope:
+      'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly openid profile',
     clientIdEnv: 'YOUTUBE_CLIENT_ID',
     clientSecretEnv: 'YOUTUBE_CLIENT_SECRET',
     clientIdParam: 'client_id',

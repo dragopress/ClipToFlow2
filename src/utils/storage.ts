@@ -1,6 +1,6 @@
 import { createDefaultNodes, createInitialState, DEFAULT_SETTINGS } from '../data/defaults';
 import type { ClipFlowState } from '../types/clipflow';
-import { migrateNodesWithTopicFinder } from './clipflow';
+import { migratePipelineNodes } from './clipflow';
 
 const STORAGE_KEY = 'clipflow_workspace_v1';
 
@@ -19,7 +19,7 @@ export function loadState(): ClipFlowState {
       clips: Array.isArray(parsed.clips) ? parsed.clips : fallback.clips,
       nodes:
         Array.isArray(parsed.nodes) && parsed.nodes.length > 0
-          ? migrateNodesWithTopicFinder(parsed.nodes)
+          ? migratePipelineNodes(parsed.nodes)
           : createDefaultNodes(),
       settings: {
         theme: parsed.settings?.theme ?? DEFAULT_SETTINGS.theme,

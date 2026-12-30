@@ -14,7 +14,8 @@ import {
   generateSrt,
 } from './clipflow';
 import { buildSrtFromEpisodeTranscript } from './contentPack';
-import { generateOfflineContentPack } from './offlineFallback';
+import { detectCoreTopicFromText, generateOfflineContentPack } from './offlineFallback';
+import type { CustomTopic } from '../types/clipflow';
 
 export interface PostPackTextEntry {
   filename: string;
@@ -255,3 +256,93 @@ export function buildClipFromPipelineRun(params: {
     cpmUsd: source.campaignRules?.cpmUsd,
   };
 }
+
+/**
+ * Creates a real, persisted Review ClipItem when saving & building from a
+ * campaign source's reference media inside Check Campaign Rules.
+ */
+export function buildClipFromCampaignSource(params: {
+  source: SourceItem;
+  publishTimes: string[];
+  existingClips: ClipItem[];
+  uiLanguage: ClipFlowSettings['uiLanguage'];
+  campaignTopics?: CustomTopic[];
+}): ClipItem {
+  const { source, publishTimes, existingClips, uiLanguage, campaignTopics = [] } = params;
+  const rules = source.campaignRules;
+  const textHint = [source.title, rules?.rulesSummary ?? '', rules?.license ?? ''].join(' ');
+  const coreTopic = detectCoreTopicFromText(textHint);
+  const topic: TopicId = coreTopic ?? 'other';
+  const topicFocus: ThemePreference = coreTopic ?? 'cosmos';
+  const linkedTopic = campaignTopics.find((t) => t.sourceId === source.id);
+
+  const durationSec = 30;
+  const startSec = 0;
+  const endSec = durationSec;
+  const scheduleSlot = pickNextOpenSlot(publishTimes, existingClips);
+  const brief = [source.title, rules?.rulesSummary ?? ''].filter(Boolean).join(' — ');
+
+  const pack = generateOfflineContentPack({
+    topicFocus,
+    brief,
+    durationSec,
+    language: uiLanguage === 'ar' ? 'ar' : uiLanguage === 'en' ? 'en' : 'both',
+    mode: 'clip',
+  });
+
+  const requiredTags = rules?.requiredHashtags ?? [];
+  const mergedTags = Array.from(
+    new Set(
+      [
+        ...requiredTags,
+        ...(coreTopic ? pack.hashtags : []),
+        linkedTopic?.tag ?? TOPIC_META[topic].tag,
+      ]
+        .map((t) => t.trim())
+        .filter(Boolean)
+    )
+  );
+
+  const hook = coreTopic
+    ? pack.hooks[0] || source.title.trim()
+    : source.title.trim().slice(0, 80) || pack.hooks[0];
+  const caption = coreTopic
+    ? pack.instagramCaption
+    : rules?.rulesSummary?.trim() || source.title.trim();
+  const transcriptSnippet = coreTopic
+    ? pack.captionTranscript
+    : rules?.rulesSummary?.trim() || source.title.trim();
+
+  return {
+    id: `camp-${Date.now()}`,
+    sourceId: source.id,
+    sourceTitle: source.title,
+    topic,
+    timeRange: formatTimeRange(startSec, endSec),
+    startSec,
+    endSec,
+    durationSec,
+    hook,
+    caption,
+    transcriptSnippet,
+    episodeTranscript: coreTopic ? pack.episodeTranscript : transcriptSnippet,
+    storyboardScenes: pack.storyboardScenes,
+    scheduleSlot,
+    status: 'review',
+    views: 0,
+    comments: 0,
+    likes: 0,
+    hashtags: mergedTags,
+    createdAt: new Date().toISOString(),
+    campaignName: rules?.title ?? source.title,
+    cpmUsd: rules?.cpmUsd,
+    ...(linkedTopic
+      ? {
+          customTopicId: linkedTopic.id,
+          customTopicLabel: linkedTopic.label,
+          customTopicTag: linkedTopic.tag,
+        }
+      : {}),
+  };
+}
+

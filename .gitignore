@@ -7,7 +7,8 @@ coverage/
 .env*
 !.env.example
 .oauth.local.json
-local.properties
-*.jks
+data/
 *.keystore
-play-service-account.json
+*.jks
+app-release-signed.apk
+app-release-bundle.aab

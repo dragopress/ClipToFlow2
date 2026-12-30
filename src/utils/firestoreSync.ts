@@ -112,6 +112,28 @@ function clampNumber(value: unknown, min: number, max: number): number {
   return Math.min(max, Math.max(min, num));
 }
 
+/**
+ * Recursively strips `undefined` values (and non-finite numbers) from objects/arrays
+ * because Firestore `setDoc()` rejects `undefined` anywhere inside nested maps.
+ */
+export function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (val === undefined) continue;
+      if (typeof val === 'number' && !Number.isFinite(val)) continue;
+      cleaned[key] = stripUndefinedDeep(val);
+    }
+    return cleaned as T;
+  }
+  return value;
+}
+
 export function toFirestoreSettings(
   ownerId: string,
   settings: ClipFlowSettings,
@@ -134,7 +156,7 @@ export function toFirestoreSettings(
   if (settings.weeklyThemeSourceId) {
     out.weeklyThemeSourceId = clampString(settings.weeklyThemeSourceId, 128);
   }
-  return out;
+  return stripUndefinedDeep(out);
 }
 
 export function toFirestoreClip(ownerId: string, clip: ClipItem): Record<string, unknown> {
@@ -177,7 +199,32 @@ export function toFirestoreClip(ownerId: string, clip: ClipItem): Record<string,
   if (clip.customTopicId) out.customTopicId = clampString(clip.customTopicId, 128);
   if (clip.customTopicLabel) out.customTopicLabel = clampString(clip.customTopicLabel, 120);
   if (clip.customTopicTag) out.customTopicTag = clampString(clip.customTopicTag, 80);
-  return out;
+  if (clip.autoTags && typeof clip.autoTags === 'object') {
+    out.autoTags = {
+      campaignTags: (clip.autoTags.campaignTags ?? [])
+        .slice(0, 8)
+        .map((t) => clampString(String(t ?? ''), 48)),
+      platformCategories: (clip.autoTags.platformCategories ?? [])
+        .slice(0, 5)
+        .map((c) => ({
+          platform: clampString(String(c.platform ?? ''), 32),
+          category: clampString(String(c.category ?? ''), 48),
+          fitScore: clampNumber(c.fitScore, 0, 100),
+        })),
+      complianceBadges: (clip.autoTags.complianceBadges ?? [])
+        .slice(0, 6)
+        .map((b) => ({
+          id: clampString(String(b.id ?? ''), 40),
+          label: clampString(String(b.label ?? ''), 48),
+          tone: b.tone === 'emerald' || b.tone === 'red' ? b.tone : 'amber',
+          reason: clampString(String(b.reason ?? ''), 180),
+        })),
+      summary: clampString(String(clip.autoTags.summary ?? ''), 260),
+      analyzedAt: clampString(String(clip.autoTags.analyzedAt ?? ''), 64),
+      model: clampString(String(clip.autoTags.model ?? 'gemini-helium'), 64),
+    };
+  }
+  return stripUndefinedDeep(out);
 }
 
 export function toFirestoreSource(ownerId: string, source: SourceItem): Record<string, unknown> {
@@ -197,9 +244,9 @@ export function toFirestoreSource(ownerId: string, source: SourceItem): Record<s
     out.category = source.category;
   }
   if (source.campaignRules && typeof source.campaignRules === 'object') {
-    out.campaignRules = source.campaignRules;
+    out.campaignRules = stripUndefinedDeep(source.campaignRules);
   }
-  return out;
+  return stripUndefinedDeep(out);
 }
 
 export function toFirestoreCampaignTopic(
@@ -223,7 +270,7 @@ export function toFirestoreCampaignTopic(
       .slice(0, 20)
       .map((h) => clampString(h, 64));
   }
-  return out;
+  return stripUndefinedDeep(out);
 }
 
 export async function pushSettingsToCloud(

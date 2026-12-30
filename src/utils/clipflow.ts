@@ -411,14 +411,21 @@ export function exportN8nWorkflow(nodes: PipelineNode[], settings: ClipFlowSetti
       case 'topic_finder':
       case 'moment':
       case 'hook':
+      case 'duplicate_check':
       case 'neutrality':
+      case 'campaign_check':
+      case 'submission_tracker':
       case 'doubledown':
+      case 'error_handler':
         return 'n8n-nodes-base.code';
       case 'transcribe':
       case 'cut':
       case 'captions':
         return 'n8n-nodes-base.executeCommand';
+      case 'approval_gate':
+        return 'n8n-nodes-base.wait';
       case 'publish':
+      case 'cross_publish':
       case 'comments':
         return 'n8n-nodes-base.httpRequest';
       default:
@@ -468,16 +475,33 @@ export function exportN8nWorkflow(nodes: PipelineNode[], settings: ClipFlowSetti
     };
   }
 
+  const errorHandlerNode = ordered.find((n) => n.kind === 'error_handler');
+  const maxRetries = Math.max(0, Number(errorHandlerNode?.config.max_retries ?? 2) || 2);
+
+  const exportedNodesWithRetry = exportedNodes.map((exported, idx) => {
+    const kind = ordered[idx].kind;
+    if (kind === 'publish' || kind === 'cross_publish') {
+      return {
+        ...exported,
+        retryOnFail: true,
+        maxTries: maxRetries + 1,
+        waitBetweenTries: 3000,
+      };
+    }
+    return exported;
+  });
+
   return {
     name: 'ClipFlow — Permitted Debate Reels Pipeline',
     active: false,
-    nodes: exportedNodes,
+    nodes: exportedNodesWithRetry,
     connections,
     settings: {
       executionOrder: 'v1',
       timezone: 'Africa/Casablanca',
       preferredTheme: settings.theme,
       publishTimes: settings.publishTimes,
+      errorFallbackToReview: Boolean(errorHandlerNode?.config.fallback_to_review ?? true),
     },
     meta: {
       exportedFrom: 'ClipFlow',
@@ -518,11 +542,49 @@ export function exportWindmillFlow(nodes: PipelineNode[], settings: ClipFlowSett
         content: `BANNED = ${JSON.stringify(settings.bannedWords)}\nREPLACEMENTS = ${JSON.stringify(settings.neutralReplacements)}\n\ndef main(hook: str, caption: str):\n    low = f"{hook} {caption}".lower()\n    hits = [w for w in BANNED if w.lower() in low]\n    if hits:\n        return {'ok': False, 'message': f"Blocked, provocative words: {', '.join(hits)}"}\n    return {'ok': True, 'message': 'Neutrality check passed.'}\n`,
       };
     }
+    if (node.kind === 'duplicate_check') {
+      return {
+        language: 'python3',
+        content: `import re\n\ndef normalize(s: str):\n    return set(re.sub(r'[^\\w\\u0600-\\u06FF\\s]', '', s.lower()).split())\n\ndef main(candidate_hook: str, existing_hooks=None, threshold: float = ${Number(node.config.similarity_threshold ?? 0.8)}):\n    a = normalize(candidate_hook)\n    best = 0.0\n    match = None\n    for h in (existing_hooks or []):\n        b = normalize(h)\n        score = (len(a & b) / len(a | b)) if (a or b) else 0.0\n        if score > best:\n            best, match = score, h\n    return {'is_duplicate': best >= threshold, 'similarity': round(best, 2), 'match': match}\n`,
+      };
+    }
+    if (node.kind === 'campaign_check') {
+      return {
+        language: 'python3',
+        content: `def main(caption: str = '', duration_sec: int = 34, required_hashtags=None, permission: bool = True, max_seconds: int = 40):\n    low = caption.lower()\n    missing = [t for t in (required_hashtags or []) if t.lower() not in low]\n    duration_ok = 10 <= duration_sec <= max_seconds\n    return {'ok': permission and duration_ok, 'permission': permission, 'duration_ok': duration_ok, 'missing_hashtags': missing}\n`,
+      };
+    }
+    if (node.kind === 'approval_gate') {
+      return {
+        language: 'python3',
+        content: `def main(approved: bool = False, clip_id: str = ''):\n    # Windmill suspends this step until human approval resumes it.\n    return {'approved': approved, 'clip_id': clip_id}\n`,
+      };
+    }
+    if (node.kind === 'cross_publish') {
+      return {
+        language: 'python3',
+        content: `def main(hook: str = '', caption: str = '', publish_tiktok: bool = ${node.config.publish_tiktok === false ? 'False' : 'True'}, publish_youtube_shorts: bool = ${node.config.publish_youtube_shorts === false ? 'False' : 'True'}):\n    yt_caption = caption if '#shorts' in caption.lower() else f"{caption} #Shorts".strip()\n    return {'tiktok_ready': publish_tiktok, 'youtube_shorts_ready': publish_youtube_shorts, 'youtube_caption': yt_caption}\n`,
+      };
+    }
+    if (node.kind === 'submission_tracker') {
+      return {
+        language: 'python3',
+        content: `def main(published_clips=None, window_minutes: int = ${Number(node.config.window_minutes ?? 30)}):\n    pending = [c for c in (published_clips or []) if c.get('submissionStatus', 'not_submitted') == 'not_submitted' and c.get('campaignName')]\n    return {'window_minutes': window_minutes, 'pending_count': len(pending), 'pending_ids': [c.get('id') for c in pending]}\n`,
+      };
+    }
+    if (node.kind === 'error_handler') {
+      return {
+        language: 'python3',
+        content: `def main(error_message: str = '', max_retries: int = ${Number(node.config.max_retries ?? 2)}, fallback_to_review: bool = ${node.config.fallback_to_review === false ? 'False' : 'True'}):\n    return {'max_retries': max_retries, 'fallback_to_review': fallback_to_review, 'alert_channel': ${JSON.stringify(String(node.config.alert_channel ?? 'in_app'))}, 'error': error_message}\n`,
+      };
+    }
     return {
       language: 'python3',
       content: `def main(**kwargs):\n    # ${node.title} (${node.titleAr})\n    return {'step': ${JSON.stringify(node.title)}, 'config': ${JSON.stringify(node.config)}, 'inputs': kwargs}\n`,
     };
   };
+
+  const hasApprovalGate = ordered.some((n) => n.kind === 'approval_gate');
 
   const modules = ordered.map((node) => {
     const raw = scriptForKind(node);
@@ -536,7 +598,7 @@ export function exportWindmillFlow(nodes: PipelineNode[], settings: ClipFlowSett
         input_transforms: {},
       },
     };
-    if (node.kind === 'publish') {
+    if (node.kind === 'approval_gate' || (!hasApprovalGate && node.kind === 'publish')) {
       mod.suspend = {
         required_events: 1,
         timeout: 86400,
@@ -712,6 +774,241 @@ export function migrateNodesWithTopicFinder(nodes: PipelineNode[]): PipelineNode
   return computeAutoLayoutNodes(merged, 4);
 }
 
+export interface DuplicateHookResult {
+  isDuplicate: boolean;
+  matchedClipId?: string;
+  matchedHook?: string;
+  similarity: number;
+  message: string;
+}
+
+function normalizeHookForComparison(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Checks whether a candidate hook matches or closely overlaps an existing clip hook
+ * using normalized exact comparison and token Jaccard similarity.
+ */
+export function checkDuplicateHook(
+  candidateHook: string,
+  existingClips: ClipItem[],
+  threshold = 0.8,
+  ignoreRejected = true
+): DuplicateHookResult {
+  const safeThreshold = Math.max(0.1, Math.min(1, Number.isFinite(threshold) ? threshold : 0.8));
+  const normCandidate = normalizeHookForComparison(candidateHook);
+  if (!normCandidate) {
+    return {
+      isDuplicate: false,
+      similarity: 0,
+      message: 'No hook text to compare.',
+    };
+  }
+
+  const candidateTokens = new Set(normCandidate.split(' ').filter(Boolean));
+  let bestSimilarity = 0;
+  let bestClip: ClipItem | undefined;
+
+  for (const clip of existingClips) {
+    if (ignoreRejected && clip.status === 'rejected') continue;
+    const normExisting = normalizeHookForComparison(clip.hook);
+    if (!normExisting) continue;
+
+    let sim = 0;
+    if (normExisting === normCandidate) {
+      sim = 1;
+    } else {
+      const existingTokens = new Set(normExisting.split(' ').filter(Boolean));
+      let intersection = 0;
+      for (const tok of candidateTokens) {
+        if (existingTokens.has(tok)) intersection += 1;
+      }
+      const union = new Set([...candidateTokens, ...existingTokens]).size;
+      sim = union > 0 ? intersection / union : 0;
+    }
+
+    if (sim > bestSimilarity) {
+      bestSimilarity = sim;
+      bestClip = clip;
+    }
+  }
+
+  const rounded = Math.round(bestSimilarity * 100) / 100;
+  const isDuplicate = Boolean(bestClip && bestSimilarity >= safeThreshold);
+
+  if (isDuplicate && bestClip) {
+    const pct = Math.round(bestSimilarity * 100);
+    return {
+      isDuplicate: true,
+      matchedClipId: bestClip.id,
+      matchedHook: bestClip.hook,
+      similarity: rounded,
+      message: `Duplicate hook (${pct}% match) with clip ${bestClip.id}: "${bestClip.hook}"`,
+    };
+  }
+
+  const pct = Math.round(bestSimilarity * 100);
+  return {
+    isDuplicate: false,
+    matchedClipId: bestClip?.id,
+    matchedHook: bestClip?.hook,
+    similarity: rounded,
+    message:
+      existingClips.length === 0
+        ? 'No existing clips to compare — hook is unique.'
+        : `Unique hook (closest match: ${pct}%, below ${Math.round(safeThreshold * 100)}% threshold).`,
+  };
+}
+
+/**
+ * Idempotently upgrades any saved 11- or 12-node pipeline to include all 18 standard nodes
+ * (Auto topic finder, Duplicate check, Campaign rules check, Human approval gate,
+ * TikTok & YouTube Shorts, 30m submission tracker, and Failure alert & retry)
+ * without overwriting existing user-edited configs.
+ */
+export function migratePipelineNodes(nodes: PipelineNode[]): PipelineNode[] {
+  const withTopicFinder = migrateNodesWithTopicFinder(nodes);
+  const working = [...withTopicFinder].sort((a, b) => a.order - b.order);
+  let added = false;
+
+  const insertAfter = (
+    targetKinds: PipelineNode['kind'][],
+    newNode: Omit<PipelineNode, 'order' | 'x' | 'y'>,
+    fallbackToEnd = false
+  ) => {
+    if (working.some((n) => n.kind === newNode.kind)) return;
+    let insertAt = -1;
+    for (const kind of targetKinds) {
+      const idx = working.findIndex((n) => n.kind === kind);
+      if (idx >= 0) {
+        insertAt = idx + 1;
+        break;
+      }
+    }
+    if (insertAt < 0) {
+      insertAt = fallbackToEnd ? working.length : working.length;
+    }
+    working.splice(insertAt, 0, {
+      ...newNode,
+      order: insertAt + 1,
+      x: 24,
+      y: 32,
+    });
+    added = true;
+  };
+
+  insertAfter(['hook'], {
+    id: 'node-duplicate-check',
+    kind: 'duplicate_check',
+    title: 'Duplicate check',
+    titleAr: 'فحص التكرار',
+    subtitle: 'Prevent repeated hooks',
+    description:
+      'Compares the candidate hook against existing clips in the queue to prevent reposting the same debate question.',
+    config: {
+      block_on_duplicate: false,
+      similarity_threshold: 0.8,
+      ignore_rejected: true,
+    },
+    status: 'idle',
+  });
+
+  insertAfter(['neutrality'], {
+    id: 'node-campaign-check',
+    kind: 'campaign_check',
+    title: 'Campaign rules check',
+    titleAr: 'فحص قواعد الحملة',
+    subtitle: 'Hashtags · Duration · Rights',
+    description:
+      'Validates active campaign requirements (required hashtags, Reel duration window, repost permission, and banned rules) before approval.',
+    config: {
+      block_on_fail: true,
+      require_hashtags: false,
+      enforce_duration: true,
+    },
+    status: 'idle',
+  });
+
+  insertAfter(['campaign_check', 'neutrality'], {
+    id: 'node-approval-gate',
+    kind: 'approval_gate',
+    title: 'Human approval gate',
+    titleAr: 'موافقة قبل النشر',
+    subtitle: 'Review pause before live post',
+    description:
+      'Pauses automated publishing until a clip has been explicitly approved in the Review queue.',
+    config: {
+      require_approval: true,
+      bypass_if_scheduled: true,
+      auto_approve_neutral: false,
+    },
+    status: 'idle',
+  });
+
+  insertAfter(['publish'], {
+    id: 'node-cross-publish',
+    kind: 'cross_publish',
+    title: 'TikTok & YouTube Shorts',
+    titleAr: 'تيك توك ويوتيوب',
+    subtitle: 'Multi-platform distribution',
+    description:
+      'Formats and prepares matching TikTok Studio drafts and YouTube #Shorts metadata alongside Instagram Reels.',
+    config: {
+      publish_tiktok: true,
+      publish_youtube_shorts: true,
+      tiktok_mode: 'draft',
+      append_shorts_tag: true,
+    },
+    status: 'idle',
+  });
+
+  insertAfter(['cross_publish', 'publish'], {
+    id: 'node-submission-tracker',
+    kind: 'submission_tracker',
+    title: '30m submission tracker',
+    titleAr: 'مهلة 30 دقيقة',
+    subtitle: 'Content Rewards live link',
+    description:
+      'Tracks published campaign Reels and flags any unsubmitted permalinks approaching or past the 30-minute payout deadline.',
+    config: {
+      window_minutes: 30,
+      warn_under_minutes: 10,
+      require_permalink: true,
+    },
+    status: 'idle',
+  });
+
+  insertAfter(
+    ['doubledown'],
+    {
+      id: 'node-error-handler',
+      kind: 'error_handler',
+      title: 'Failure alert & retry',
+      titleAr: 'تنبيه الأخطاء وإعادة المحاولة',
+      subtitle: 'Retry · Fallback queue · Alert',
+      description:
+        'Monitors pipeline failures or missing media URLs, retries automatically, and falls back to the manual Review queue with an alert.',
+      config: {
+        max_retries: 2,
+        fallback_to_review: true,
+        alert_channel: 'in_app',
+      },
+      status: 'idle',
+    },
+    true
+  );
+
+  if (!added) return nodes;
+
+  const reordered = working.map((node, idx) => ({ ...node, order: idx + 1 }));
+  return computeAutoLayoutNodes(reordered, 4);
+}
+
 /**
  * Builds a clean, neutral debate brief from a campaign/source so VideoGeneratorModal
  * can immediately generate a 9:16 video for campaigns that do not yet have a clip.
@@ -719,14 +1016,26 @@ export function migrateNodesWithTopicFinder(nodes: PipelineNode[]): PipelineNode
 export function buildCampaignVideoBrief(source: SourceItem, isAr = false): string {
   const summary = source.campaignRules?.rulesSummary?.trim();
   const tags = source.campaignRules?.requiredHashtags?.slice(0, 3).join(' ') ?? '';
+  const refTitles = (source.campaignRules?.referenceMaterials ?? [])
+    .slice(0, 3)
+    .map((r) => r.title.trim())
+    .filter(Boolean);
+  const refsNote =
+    refTitles.length > 0
+      ? isAr
+        ? ` | مراجع: ${refTitles.join('، ')}`
+        : ` | Refs: ${refTitles.join(', ')}`
+      : '';
+
   if (summary) {
     const clipped = summary.slice(0, 260);
     return isAr
-      ? `حملة "${source.title}": ${clipped}${tags ? ` (${tags})` : ''}`
-      : `${source.title}: ${clipped}${tags ? ` (${tags})` : ''}`;
+      ? `حملة "${source.title}": ${clipped}${tags ? ` (${tags})` : ''}${refsNote}`
+      : `${source.title}: ${clipped}${tags ? ` (${tags})` : ''}${refsNote}`;
   }
   return isAr
-    ? `مقطع نقاش متوازن من "${source.title}". اعرض السؤال الرئيسي، ثم وجهتي نظر باحترام وهدوء، واختم بسؤال مفتوح للجمهور.`
-    : `Balanced debate Reel from "${source.title}". Present the core question, share two respectful perspectives clearly, and end with an open question for viewers.`;
+    ? `مقطع نقاش متوازن من "${source.title}". اعرض السؤال الرئيسي، ثم وجهتي نظر باحترام وهدوء، واختم بسؤال مفتوح للجمهور.${refsNote}`
+    : `Balanced debate Reel from "${source.title}". Present the core question, share two respectful perspectives clearly, and end with an open question for viewers.${refsNote}`;
 }
+
 
