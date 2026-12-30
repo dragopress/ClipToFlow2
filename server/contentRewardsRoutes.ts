@@ -115,12 +115,15 @@ async function exchange(
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const store = readStore();
   if (!store.clientId) return { ok: false, error: 'not registered yet' };
+  if (grantType === 'authorization_code' && !store.pkceVerifier) {
+    return { ok: false, error: 'missing PKCE verifier — restart sign-in' };
+  }
   const body = new URLSearchParams({
     grant_type: grantType,
     client_id: store.clientId,
     redirect_uri: callbackUrl(),
     ...(grantType === 'authorization_code'
-      ? { code: grant }
+      ? { code: grant, code_verifier: store.pkceVerifier ?? '' }
       : { refresh_token: grant }),
   });
   try {
@@ -195,6 +198,8 @@ async function mcpCall(
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    'MCP-Protocol-Version': MCP_PROTOCOL,
     'Mcp-Method': 'tools/call',
     'Mcp-Name': tool,
   };
@@ -252,7 +257,7 @@ export async function listMyCampaigns(): Promise<McpResult> {
     );
     if (!res.ok) return res;
     const data = res.result ?? {};
-    out.push(...(data.data ?? data.campaigns ?? []));
+    out.push(...(data.data ?? data.campaigns ?? []).filter((c: any) => c != null));
     if (!data.has_more) break;
     cursor = data.next_cursor;
   }
@@ -300,7 +305,7 @@ function campaignToInspection(campaign: any, url: string): Record<string, unknow
   const text: string = campaign?.description ?? '';
   const rules = deriveRules(text);
   const platforms: Array<{ rate?: { value?: number }; country_rates?: unknown }> =
-    campaign?.platforms ?? [];
+    (campaign?.platforms ?? []).filter((p: any) => p != null);
   const rates = platforms
     .map((p) => (p.country_rates ? undefined : p.rate?.value))
     .filter((v): v is number => typeof v === 'number');
