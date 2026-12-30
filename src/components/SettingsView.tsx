@@ -40,6 +40,7 @@ import { downloadJson, readJsonFile } from '../utils/storage';
 import { AndroidAppSection } from './AndroidAppSection';
 import { SettingsAutomationSection } from './SettingsAutomationSection';
 import { SettingsIntegrationsSection } from './SettingsIntegrationsSection';
+import { SettingsWhopSection } from './SettingsWhopSection';
 
 interface SettingsViewProps {
   settings: ClipFlowSettings;
@@ -679,6 +680,8 @@ export function SettingsView({
         onUpdateSettings={onUpdateSettings}
         onNotify={onNotify}
       />
+
+      <SettingsWhopSection isAr={isAr} onNotify={onNotify} />
 
       <AndroidAppSection isAr={isAr} onNotify={onNotify} />
 

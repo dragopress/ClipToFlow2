@@ -78,6 +78,8 @@ import { PublishClipModal } from './PublishClipModal';
 import { QuickShareModal } from './QuickShareModal';
 import { ReelPreview } from './ReelPreview';
 import { SwipeableClipCard } from './SwipeableClipCard';
+import { WhopSyncCard } from './WhopSyncCard';
+import type { WhopClipSyncUpdate } from '../utils/whopHelpers';
 
 interface DashboardViewProps {
   clips: ClipItem[];
@@ -118,6 +120,7 @@ interface DashboardViewProps {
     patch: Partial<Record<PublishPlatform, PlatformPublishRecord>>
   ) => void;
   onUpdateClipAutoTags?: (clipId: string, autoTags: ClipAutoTagResult) => void;
+  onApplyWhopUpdates?: (updates: WhopClipSyncUpdate[]) => void;
   onDeleteClip: (clipId: string) => void;
   onNavigate: (screen: AppScreen) => void;
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
@@ -163,6 +166,7 @@ export function DashboardView({
   onUpdateSubmissionStatus,
   onUpdateClipPublishStatus,
   onUpdateClipAutoTags,
+  onApplyWhopUpdates,
   onDeleteClip,
   onNavigate,
   onNotify,
@@ -698,6 +702,14 @@ export function DashboardView({
           </div>
         </div>
       </section>
+
+      {/* Whop Content Rewards Sync */}
+      <WhopSyncCard
+        clips={clips}
+        uiLanguage={uiLanguage}
+        onApplyWhopUpdates={onApplyWhopUpdates}
+        onNotify={onNotify}
+      />
 
       {/* Campaign Deadline Alerts Banner */}
       {deadlineAlerts.length > 0 && (
@@ -1495,8 +1507,8 @@ export function DashboardView({
 
         {/* Comments Analytics (Double Down Rule) */}
         <section className="lg:col-span-5 rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#15171A] overflow-hidden">
-          <div className="px-5 py-4 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-4">
-            <div>
+          <div className="px-5 py-4 border-b border-neutral-200 dark:border-neutral-800 flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 basis-[200px]">
               <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-50">
                 {copy.winningTopicTitle}
               </h2>
@@ -1532,7 +1544,7 @@ export function DashboardView({
                 );
               })()}
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={onOpenTopicAutomation}

@@ -39,6 +39,7 @@ import {
   deriveCampaignTopicsFromSource,
   mergeCampaignTopics,
 } from './utils/campaignTopics';
+import type { WhopClipSyncUpdate } from './utils/whopHelpers';
 import { initFirebaseAuth, type AuthUserSummary } from './utils/firebaseAuth';
 import {
   deleteCampaignTopicFromCloud,
@@ -865,6 +866,33 @@ export default function App() {
     }));
   }
 
+  function handleApplyWhopClipUpdates(updates: WhopClipSyncUpdate[]) {
+    if (updates.length === 0) return;
+    const byId = new Map(updates.map((u) => [u.clipId, u]));
+    setState((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => {
+        const update = byId.get(c.id);
+        if (!update) return c;
+        // Avoid downgrading an already-paid clip back to approved/rejected
+        const nextStatus =
+          c.submissionStatus === 'paid' && update.submissionStatus !== 'paid'
+            ? 'paid'
+            : update.submissionStatus;
+        return {
+          ...c,
+          submissionStatus: nextStatus,
+          payoutAmountUsd:
+            update.submissionStatus === 'rejected' && nextStatus === 'rejected'
+              ? 0
+              : update.payoutAmountUsd > 0
+                ? update.payoutAmountUsd
+                : c.payoutAmountUsd,
+        };
+      }),
+    }));
+  }
+
   function handleDeleteClip(clipId: string) {
     setState((prev) => ({
       ...prev,
@@ -1042,6 +1070,7 @@ export default function App() {
             onUpdateSubmissionStatus={handleUpdateSubmissionStatus}
             onUpdateClipPublishStatus={handleUpdateClipPublishStatus}
             onUpdateClipAutoTags={handleUpdateClipAutoTags}
+            onApplyWhopUpdates={handleApplyWhopClipUpdates}
             onDeleteClip={handleDeleteClip}
             onNavigate={setActiveScreen}
             onNotify={notify}

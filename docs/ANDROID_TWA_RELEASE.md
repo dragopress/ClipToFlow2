@@ -38,7 +38,7 @@ Commit the generated Android project (Gradle wrapper, settings, app module) to t
 ## Build locally
 
 ```bash
-bubblewrap build --manifest=.
+bubblewrap build --manifest=./twa-manifest.json
 ```
 
 Bubblewrap emits `app-release-signed.apk` and `app-release-bundle.aab` when signing is configured. Keep `android.keystore` out of Git.
@@ -67,7 +67,7 @@ Use the Play App Signing certificate for the Play-installed app. A local upload 
 bun install --frozen-lockfile
 bun run lint
 bun run build
-bunx tsx --test src/utils/clipflow.test.ts
+bunx tsx --test src/utils/*.test.ts
 ```
 
 Then validate the hosted PWA with:
