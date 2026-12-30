@@ -53,6 +53,7 @@ import { registerAiFeatureRoutes } from './server/aiFeatures.ts';
 import { registerAutomationRoutes } from './server/automationRoutes.ts';
 import { registerPublishRoutes } from './server/publishRoutes.ts';
 import { registerVideoNormalizeRoute } from './server/videoNormalizeRoute.ts';
+import { registerContentRewardsRoutes } from './server/contentRewardsRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -420,6 +421,7 @@ async function startServer() {
   registerAutomationRoutes(app);
   registerAiFeatureRoutes(app);
   registerVideoNormalizeRoute(app);
+  registerContentRewardsRoutes(app);
 
   app.post('/api/auth/:provider/config', (req, res) => {
     if (!isAllowedRequestOrigin(req.headers.origin)) {

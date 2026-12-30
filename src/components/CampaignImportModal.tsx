@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -76,7 +76,23 @@ export function CampaignImportModal({
   const [decisionLoading, setDecisionLoading] = useState(false);
   const [decisionVerdict, setDecisionVerdict] = useState<AiDecisionVerdict | null>(null);
   const [showSearchCheck, setShowSearchCheck] = useState(false);
+  const [crConnected, setCrConnected] = useState(false);
   const docInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/cr/status')
+      .then((r) => (r.ok ? r.json() : { signedIn: false }))
+      .then((j: { signedIn?: boolean }) => {
+        if (!cancelled) setCrConnected(Boolean(j.signedIn));
+      })
+      .catch(() => {
+        /* server without the Content Rewards routes — Gemini flow still works */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function handleAnalyzeDocument(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -218,6 +234,54 @@ export function CampaignImportModal({
 
     setLoading(true);
     setError(null);
+
+    // Live path first: if the creator is signed in to Content Rewards, read the
+    // actual brief of the joined campaign — no AI guessing, real rules and CPM.
+    if (crConnected) {
+      try {
+        const crResponse = await fetch('/api/cr/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: cleanUrl }),
+        });
+        if (crResponse.ok) {
+          const payload = (await crResponse.json()) as Partial<CampaignInspection>;
+          const inspection: CampaignInspection = {
+            title: String(payload.title || 'Content Rewards campaign'),
+            url: String(payload.url || cleanUrl),
+            license: String(payload.license || 'Joined Content Rewards campaign'),
+            permission: true,
+            cpmUsd: typeof payload.cpmUsd === 'number' ? payload.cpmUsd : undefined,
+            submissionWindowMin:
+              typeof payload.submissionWindowMin === 'number'
+                ? payload.submissionWindowMin
+                : undefined,
+            requiredHashtags: Array.isArray(payload.requiredHashtags)
+              ? payload.requiredHashtags.map(String)
+              : [],
+            bannedContentRules: Array.isArray(payload.bannedContentRules)
+              ? payload.bannedContentRules.map(String)
+              : [],
+            rulesSummary: String(payload.rulesSummary || ''),
+            urlAccessible: true,
+            checkedAt: String(payload.checkedAt || new Date().toISOString()),
+            checks: Array.isArray(payload.checks) ? payload.checks : [],
+            suggestedTopics: [],
+            referenceMaterials: [],
+          };
+          setResult(inspection);
+          setEditableTitle(inspection.title);
+          setEditableLicense(inspection.license);
+          setEditablePermission(true);
+          setLoading(false);
+          onNotify('Imported the live brief of your joined campaign from Content Rewards.', 'success');
+          return;
+        }
+        // 401/404 → fall through to the Gemini inspection path
+      } catch {
+        /* fall through to the Gemini path */
+      }
+    }
 
     try {
       const response = await fetch('/api/inspect-campaign', {
@@ -451,6 +515,27 @@ export function CampaignImportModal({
         </div>
 
         <div className="overflow-y-auto p-5 space-y-5">
+          <div
+            className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2 text-xs ${
+              crConnected
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
+                : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300'
+            }`}
+          >
+            <span>
+              {crConnected
+                ? '✓ Content Rewards connected — pasting a joined campaign URL imports the live brief (real rules, CPM, submission window).'
+                : 'Not connected to Content Rewards — campaign rules are AI-guessed from the page. Connect to import live briefs of campaigns you joined.'}
+            </span>
+            <a
+              href="/auth/cr/login"
+              target="_blank"
+              rel="noopener"
+              className="shrink-0 rounded-md bg-neutral-900 px-2.5 py-1 font-medium text-white hover:opacity-80 dark:bg-white dark:text-neutral-900"
+            >
+              {crConnected ? 'Reconnect' : 'Connect'}
+            </a>
+          </div>
           <form onSubmit={handleInspect} className="space-y-3">
             <div>
               <label
