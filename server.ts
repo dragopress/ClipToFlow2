@@ -54,6 +54,7 @@ import { registerAutomationRoutes } from './server/automationRoutes.ts';
 import { registerPublishRoutes } from './server/publishRoutes.ts';
 import { registerVideoNormalizeRoute } from './server/videoNormalizeRoute.ts';
 import { registerContentRewardsRoutes } from './server/contentRewardsRoutes.ts';
+import { registerWhopRoutes } from './server/whopRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -123,6 +124,7 @@ async function startServer() {
     '/api/ai/semantic-match',
     '/api/ai/transcribe',
     '/api/video/normalize-reels',
+    '/api/whop/webhook',
   ]);
   const transcriptJsonPaths = new Set([
     '/api/find-moments',
@@ -422,6 +424,7 @@ async function startServer() {
   registerAiFeatureRoutes(app);
   registerVideoNormalizeRoute(app);
   registerContentRewardsRoutes(app);
+  registerWhopRoutes(app);
 
   app.post('/api/auth/:provider/config', (req, res) => {
     if (!isAllowedRequestOrigin(req.headers.origin)) {

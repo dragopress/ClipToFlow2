@@ -35,11 +35,14 @@ export interface CampaignReferenceMaterial {
   isSourceFootage?: boolean;
 }
 
+export type CampaignKind = 'clipping' | 'ugc';
+
 export interface CampaignInspection {
   title: string;
   url: string;
   license: string;
   permission: boolean;
+  campaignKind?: CampaignKind;
   cpmUsd?: number;
   submissionWindowMin?: number;
   requiredHashtags: string[];
@@ -64,6 +67,7 @@ export interface SourceItem {
   permission: boolean;
   status: SourceStatus;
   category?: 'debate' | 'campaign';
+  campaignKind?: CampaignKind;
   createdAt: string;
   campaignRules?: CampaignInspection;
 }

@@ -39,6 +39,7 @@ import {
   deriveCampaignTopicsFromSource,
   mergeCampaignTopics,
 } from './utils/campaignTopics';
+import type { CrClipSyncUpdate } from './utils/rewardsHelpers';
 import type { WhopClipSyncUpdate } from './utils/whopHelpers';
 import { initFirebaseAuth, type AuthUserSummary } from './utils/firebaseAuth';
 import {
@@ -893,6 +894,30 @@ export default function App() {
     }));
   }
 
+  function handleApplyCrClipUpdates(updates: CrClipSyncUpdate[]) {
+    if (updates.length === 0) return;
+    const rank = (s: SubmissionStatus | undefined) =>
+      s === 'paid' ? 4 : s === 'approved' ? 3 : s === 'submitted' ? 2 : s === 'rejected' ? 1 : 0;
+    const byId = new Map(updates.map((u) => [u.clipId, u]));
+    setState((prev) => ({
+      ...prev,
+      clips: prev.clips.map((c) => {
+        const update = byId.get(c.id);
+        if (!update) return c;
+        const nextStatus =
+          rank(c.submissionStatus) > rank(update.submissionStatus)
+            ? c.submissionStatus
+            : update.submissionStatus;
+        return {
+          ...c,
+          submissionStatus: nextStatus,
+          payoutAmountUsd:
+            update.payoutAmountUsd > 0 ? update.payoutAmountUsd : c.payoutAmountUsd,
+        };
+      }),
+    }));
+  }
+
   function handleDeleteClip(clipId: string) {
     setState((prev) => ({
       ...prev,
@@ -1071,6 +1096,7 @@ export default function App() {
             onUpdateClipPublishStatus={handleUpdateClipPublishStatus}
             onUpdateClipAutoTags={handleUpdateClipAutoTags}
             onApplyWhopUpdates={handleApplyWhopClipUpdates}
+            onApplyCrUpdates={handleApplyCrClipUpdates}
             onDeleteClip={handleDeleteClip}
             onNavigate={setActiveScreen}
             onNotify={notify}
@@ -1235,6 +1261,36 @@ export default function App() {
             setVideoModalMode('video');
             setVideoAutoAudioOnOpen(false);
             setVideoAutoBgOnOpen(false);
+          }}
+          onSaveClipToQueue={(clip, isEdit) => {
+            setState((prev) => ({
+              ...prev,
+              clips: isEdit
+                ? prev.clips.map((c) => (c.id === clip.id ? clip : c))
+                : [clip, ...prev.clips],
+              logs: [
+                {
+                  id: `log-${Date.now()}`,
+                  timestamp: nowHHMM(),
+                  nodeTitle: 'Video Studio',
+                  level: 'success' as const,
+                  message: isEdit
+                    ? `Updated studio clip in queue: "${clip.hook}"`
+                    : `Saved studio clip to Review queue: "${clip.hook}"`,
+                },
+                ...prev.logs,
+              ].slice(0, 60),
+            }));
+            notify(
+              state.settings.uiLanguage === 'ar'
+                ? isEdit
+                  ? 'تم تحديث المقطع في قائمة الانتظار.'
+                  : 'تم حفظ المقطع في قائمة الانتظار للمراجعة.'
+                : isEdit
+                  ? 'Updated clip in Dashboard queue.'
+                  : 'Saved clip to Dashboard queue (Review).',
+              'success'
+            );
           }}
           onNotify={notify}
         />

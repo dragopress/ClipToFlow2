@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import type { CustomTopic, SourceItem, ThemePreference, UiLanguage } from '../types/clipflow';
 import { isQuotaOrUnavailableError } from '../utils/offlineFallback';
+import { resolveStudioWorkflow } from '../utils/sourceCategories';
 import {
   buildReferenceProxyUrl,
   partitionReferenceMaterials,
@@ -69,6 +70,8 @@ export function SlideshowGeneratorPanel({
   );
   const [slideCount, setSlideCount] = useState<number>(5);
   const [themeId, setThemeId] = useState<SlideshowThemeId>('midnight');
+
+  const workflow = useMemo(() => resolveStudioWorkflow(source), [source]);
 
   const subject = useMemo(
     () => summarizeSourceSubject(source, campaignTopics, language, winningTheme),
@@ -444,10 +447,30 @@ export function SlideshowGeneratorPanel({
       id: `slide-${Date.now()}`,
       role: 'question',
       badge: isAr ? 'نقطة إضافية' : 'KEY POINT',
-      headline: isAr ? 'سؤال إضافي للتأمل' : 'Another angle to consider',
-      body: isAr
-        ? 'أضف فكرة مختصرة وواضحة تدعم توازن النقاش.'
-        : 'Add a concise, neutral point that rounds out the conversation.',
+      headline:
+        workflow === 'campaign_ugc'
+          ? isAr
+            ? 'لقطة إضافية للمنتج أو التجربة'
+            : 'Extra creator takeaway'
+          : workflow === 'campaign_clipping'
+            ? isAr
+              ? 'نقطة سريعة إضافية'
+              : 'Additional highlight'
+            : isAr
+              ? 'سؤال إضافي للتأمل'
+              : 'Another angle to consider',
+      body:
+        workflow === 'campaign_ugc'
+          ? isAr
+            ? 'أضف ملاحظة شخصية أو فائدة عملية واضحة.'
+            : 'Share one specific, authentic detail from your experience.'
+          : workflow === 'campaign_clipping'
+            ? isAr
+              ? 'أضف فكرة مختصرة تحافظ على انتباه المشاهد.'
+              : 'Add one tight line that reinforces the campaign clip message.'
+            : isAr
+              ? 'أضف فكرة مختصرة وواضحة تدعم توازن النقاش.'
+              : 'Add a concise, neutral point that rounds out the conversation.',
       durationSec: 4,
     };
     setDeck((prev) => ({ ...prev, slides: [...prev.slides, newSlide] }));
@@ -702,20 +725,45 @@ export function SlideshowGeneratorPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="inline-flex items-center gap-1.5 text-xs font-bold text-neutral-900 dark:text-neutral-100">
               <Info className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
-              {subject.category === 'campaign'
+              {workflow === 'campaign_ugc'
                 ? isAr
-                  ? 'عن ماذا تدور هذه الحملة؟'
-                  : 'What this campaign is about'
-                : isAr
-                  ? 'عن ماذا يدور هذا النقاش؟'
-                  : 'What this debate is about'}
+                  ? 'عن ماذا تدور حملة UGC هذه؟'
+                  : 'What this UGC campaign is about'
+                : workflow === 'campaign_clipping'
+                  ? isAr
+                    ? 'عن ماذا تدور حملة القصّ هذه؟'
+                    : 'What this clipping campaign is about'
+                  : isAr
+                    ? 'عن ماذا يدور هذا النقاش؟'
+                    : 'What this debate is about'}
             </div>
-            <span
-              dir="ltr"
-              className="px-1.5 py-0.5 rounded bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C] text-[10px] font-mono font-semibold"
-            >
-              {subject.linkedTopicTag}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase ${
+                  workflow === 'campaign_ugc'
+                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60'
+                    : workflow === 'campaign_clipping'
+                      ? 'bg-purple-50 dark:bg-purple-950/60 text-purple-800 dark:text-purple-300 border border-purple-200 dark:border-purple-800/60'
+                      : 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800/60'
+                }`}
+              >
+                {workflow === 'campaign_ugc'
+                  ? 'UGC'
+                  : workflow === 'campaign_clipping'
+                    ? isAr
+                      ? 'قصّ'
+                      : 'Clipping'
+                    : isAr
+                      ? 'نقاش'
+                      : 'Debate'}
+              </span>
+              <span
+                dir="ltr"
+                className="px-1.5 py-0.5 rounded bg-[#E8590C]/10 text-[#C2410C] dark:text-[#FB923C] text-[10px] font-mono font-semibold"
+              >
+                {subject.linkedTopicTag}
+              </span>
+            </div>
           </div>
           <p dir="auto" className="bidi-text text-xs text-neutral-700 dark:text-neutral-300 leading-relaxed">
             {subject.summary}

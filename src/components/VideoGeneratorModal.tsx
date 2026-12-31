@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { TOPIC_META } from '../data/defaults';
 import type {
+  CampaignKind,
   CampaignReferenceMaterial,
   ClipItem,
   CustomTopic,
@@ -57,9 +58,13 @@ import {
   isQuotaOrUnavailableError,
 } from '../utils/offlineFallback';
 import {
+  buildSeparatedWorkflowBrief,
+  classifyCampaignKind,
   classifySourceCategory,
   getLinkedCampaignTopicsForSource,
+  resolveStudioWorkflow,
   resolveTopicFocusForSource,
+  type SourceCategory,
 } from '../utils/sourceCategories';
 import {
   encodeTrimmedMonoWav16k,
@@ -138,6 +143,7 @@ interface VideoGeneratorModalProps {
   bannedWords: string[];
   neutralReplacements: Record<string, string>;
   onClose: () => void;
+  onSaveClipToQueue?: (clip: ClipItem, isEdit: boolean) => void;
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
 }
 
@@ -163,18 +169,6 @@ function resolveEffectiveTopic(
   return inferTopicFromText(textHint, 'cosmos');
 }
 
-function buildBriefForCampaignTopic(
-  topic: CustomTopic,
-  sourceTitle: string,
-  language: 'both' | 'en' | 'ar'
-): string {
-  const srcNote = sourceTitle ? ` from "${sourceTitle}"` : '';
-  if (language === 'ar') {
-    return `نقاش متوازن حول موضوع ${topic.labelAr}${sourceTitle ? ` من "${sourceTitle}"` : ''}. قدم وجهة نظر أولى مبنية على الأدلة العملية ووجهة نظر ثانية تناقش الأثر والقيم، ثم اختم بسؤال مفتوح للمتابعين.`;
-  }
-  return `Balanced debate segment on ${topic.label}${srcNote}. Present one perspective focused on practical outcomes and evidence, followed by a thoughtful counterpoint on tradeoffs and values, ending with an open question for viewers.`;
-}
-
 export function VideoGeneratorModal({
   initialClip = null,
   initialSource = null,
@@ -190,6 +184,7 @@ export function VideoGeneratorModal({
   bannedWords,
   neutralReplacements,
   onClose,
+  onSaveClipToQueue,
   onNotify,
 }: VideoGeneratorModalProps) {
   const isAr = uiLanguage === 'ar';
@@ -205,22 +200,49 @@ export function VideoGeneratorModal({
     null;
 
   const [selectedSourceId, setSelectedSourceId] = useState<string>(initialSourceObj?.id ?? '');
-  const activeSource = useMemo(
-    () =>
-      (selectedSourceId ? sources.find((s) => s.id === selectedSourceId) ?? null : null) ??
-      initialSourceObj,
-    [selectedSourceId, sources, initialSourceObj]
+  const [workflowTab, setWorkflowTab] = useState<SourceCategory>(() =>
+    initialSourceObj ? classifySourceCategory(initialSourceObj) : 'debate'
   );
-  const activeSourceCategory = useMemo(
-    () => (activeSource ? classifySourceCategory(activeSource) : 'debate'),
-    [activeSource]
+  const [campaignKindOverride, setCampaignKindOverride] = useState<CampaignKind | null>(null);
+  const debateSources = useMemo(
+    () => permittedSources.filter((s) => classifySourceCategory(s) === 'debate'),
+    [permittedSources]
+  );
+  const campaignSources = useMemo(
+    () => permittedSources.filter((s) => classifySourceCategory(s) === 'campaign'),
+    [permittedSources]
+  );
+  const visibleSources = workflowTab === 'campaign' ? campaignSources : debateSources;
+  const activeSource = useMemo(() => {
+    if (selectedSourceId) {
+      const found = sources.find((s) => s.id === selectedSourceId) ?? null;
+      if (found && classifySourceCategory(found) === workflowTab) return found;
+    }
+    return visibleSources[0] ?? null;
+  }, [selectedSourceId, sources, workflowTab, visibleSources]);
+  const activeCampaignKind: CampaignKind = useMemo(() => {
+    if (campaignKindOverride) return campaignKindOverride;
+    if (activeSource && classifySourceCategory(activeSource) === 'campaign') {
+      return classifyCampaignKind(activeSource);
+    }
+    return 'clipping';
+  }, [campaignKindOverride, activeSource]);
+  const activeWorkflow = useMemo(
+    () =>
+      workflowTab === 'debate'
+        ? 'debate'
+        : resolveStudioWorkflow(activeSource, activeCampaignKind) === 'campaign_ugc'
+          ? 'campaign_ugc'
+          : 'campaign_clipping',
+    [workflowTab, activeSource, activeCampaignKind]
   );
   const sourceRefs = useMemo(
     () => partitionReferenceMaterials(activeSource?.campaignRules?.referenceMaterials),
     [activeSource]
   );
   const hasCampaignMedia =
-    sourceRefs.directVideos.length > 0 || sourceRefs.directImages.length > 0;
+    workflowTab === 'campaign' &&
+    (sourceRefs.directVideos.length > 0 || sourceRefs.directImages.length > 0);
   const defaultSourceTitle =
     activeSource?.title ??
     initialClip?.sourceTitle ??
@@ -367,6 +389,7 @@ export function VideoGeneratorModal({
   const [rendering, setRendering] = useState(false);
   const [normalizingReels, setNormalizingReels] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
+  const [renderElapsedSec, setRenderElapsedSec] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [renderedBlob, setRenderedBlob] = useState<Blob | null>(null);
@@ -777,6 +800,68 @@ export function VideoGeneratorModal({
       bgMediaEl.pause();
     }
   }, [bgMediaEl, isPlayingPreview, videoUrl, rendering]);
+
+  // Track elapsed render time cleanly for export feedback
+  useEffect(() => {
+    if (!rendering) {
+      setRenderElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const id = window.setInterval(() => {
+      setRenderElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [rendering]);
+
+  // Editor keyboard shortcuts: Space play/pause, I trim in, O trim out
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      if (rendering || videoUrl) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setIsPlayingPreview((p) => !p);
+      } else if (e.key === 'i' || e.key === 'I') {
+        e.preventDefault();
+        const at = Math.max(0, Math.min(sourceDurationSec - 1, previewTimeRef.current));
+        const clamped = clampTrimWindow(at, activeTrim.endSec, sourceDurationSec, 1);
+        setTrimStartSec(clamped.startSec);
+        setTrimEndSec(clamped.endSec);
+        setDurationSec(clamped.durationSec);
+        setScript((prev) => ({
+          ...prev,
+          durationSec: clamped.durationSec,
+          scenes: rescaleScenesToDuration(prev.scenes, clamped.durationSec),
+        }));
+      } else if (e.key === 'o' || e.key === 'O') {
+        e.preventDefault();
+        const at = Math.max(activeTrim.startSec + 1, Math.min(sourceDurationSec, previewTimeRef.current));
+        const clamped = clampTrimWindow(activeTrim.startSec, at, sourceDurationSec, 1);
+        setTrimStartSec(clamped.startSec);
+        setTrimEndSec(clamped.endSec);
+        setDurationSec(clamped.durationSec);
+        setScript((prev) => ({
+          ...prev,
+          durationSec: clamped.durationSec,
+          scenes: rescaleScenesToDuration(prev.scenes, clamped.durationSec),
+        }));
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [rendering, videoUrl, sourceDurationSec, activeTrim.startSec, activeTrim.endSec]);
 
   async function loadRemoteBackgroundRef(
     item: CampaignReferenceMaterial,
@@ -1730,11 +1815,11 @@ export function VideoGeneratorModal({
     setAudioError(null);
   }
 
-  function handleSourceChange(nextId: string) {
-    setSelectedSourceId(nextId);
-    const nextSrc = sources.find((s) => s.id === nextId) ?? null;
-    if (!nextSrc) return;
-    if (videoPlaylist.length > 0 && videoPlaylist[0].sourceId !== nextId) {
+  function applySourceSelection(nextSrc: SourceItem, nextTab: SourceCategory) {
+    setWorkflowTab(nextTab);
+    setSelectedSourceId(nextSrc.id);
+    setCampaignKindOverride(null);
+    if (videoPlaylist.length > 0 && videoPlaylist[0].sourceId !== nextSrc.id) {
       clearVideoPlaylist(true);
       onNotify(
         isAr
@@ -1743,7 +1828,6 @@ export function VideoGeneratorModal({
         'info'
       );
     }
-    // Allow the newly selected campaign's fetched media to auto-load
     manualBgChosenRef.current = false;
     setBgMediaUrl(null);
     setPreferAiWithMedia(false);
@@ -1752,11 +1836,76 @@ export function VideoGeneratorModal({
     setTopicFocus(linked.choice as TopicFocusChoice);
     setTopicFocusAutoLinked(linked.isAutoLinked);
     setTopic(linked.coreTopic);
-    setStyle(linked.customTopic ? 'debate_split' : pickBestStyleForTopic(linked.coreTopic));
-    const nextBrief = linked.customTopic
-      ? buildBriefForCampaignTopic(linked.customTopic, nextSrc.title, language)
-      : buildCampaignVideoBrief(nextSrc, isAr);
+    const nextWf = nextTab === 'debate' ? 'debate' : resolveStudioWorkflow(nextSrc);
+    setStyle(nextWf === 'debate' ? pickBestStyleForTopic(linked.coreTopic) : 'minimal');
+    const nextBrief = buildSeparatedWorkflowBrief({
+      workflow: nextWf,
+      source: nextSrc,
+      customTopic: linked.customTopic,
+      language,
+      debateFallbackBrief:
+        nextWf === 'debate'
+          ? buildAutoBriefForTopic(linked.coreTopic, nextSrc.title, language)
+          : undefined,
+    });
     setPrompt(nextBrief);
+  }
+
+  function handleSourceChange(nextId: string) {
+    const nextSrc = sources.find((s) => s.id === nextId) ?? null;
+    if (!nextSrc) return;
+    applySourceSelection(nextSrc, classifySourceCategory(nextSrc));
+  }
+
+  function handleWorkflowTabChange(nextTab: SourceCategory) {
+    if (nextTab === workflowTab) return;
+    setWorkflowTab(nextTab);
+    setCampaignKindOverride(null);
+    setAutoStatusNote(null);
+    const pool = nextTab === 'campaign' ? campaignSources : debateSources;
+    if (pool.length > 0) {
+      applySourceSelection(pool[0], nextTab);
+    } else {
+      setSelectedSourceId('');
+      setTopicFocus('auto');
+      setTopicFocusAutoLinked(false);
+      const nextWf = nextTab === 'debate' ? 'debate' : 'campaign_clipping';
+      setPrompt(
+        buildSeparatedWorkflowBrief({
+          workflow: nextWf,
+          source: null,
+          customTopic: null,
+          language,
+          debateFallbackBrief:
+            nextTab === 'debate'
+              ? buildAutoBriefForTopic(winningTheme === 'any' ? 'cosmos' : winningTheme, '', language)
+              : undefined,
+        })
+      );
+    }
+  }
+
+  function handleCampaignKindChange(nextKind: CampaignKind) {
+    setCampaignKindOverride(nextKind);
+    const nextWf = nextKind === 'ugc' ? 'campaign_ugc' : 'campaign_clipping';
+    setPrompt(
+      buildSeparatedWorkflowBrief({
+        workflow: nextWf,
+        source: activeSource,
+        customTopic: activeCustomTopic,
+        language,
+      })
+    );
+    onNotify(
+      nextKind === 'ugc'
+        ? isAr
+          ? 'تم التبديل إلى وضع حملة UGC (ملخص إبداعي).'
+          : 'Switched to UGC Campaign brief.'
+        : isAr
+          ? 'تم التبديل إلى وضع حملة القصّ (Clipping).'
+          : 'Switched to Clipping Campaign brief.',
+      'info'
+    );
   }
 
   function handleTopicFocusChange(nextChoice: TopicFocusChoice) {
@@ -1764,31 +1913,55 @@ export function VideoGeneratorModal({
     setTopicFocusAutoLinked(false);
     const resolved = resolveEffectiveTopic(nextChoice, winningTheme, prompt);
     setTopic(resolved);
-    setStyle(nextChoice.startsWith('custom:') ? 'debate_split' : pickBestStyleForTopic(resolved));
+    setStyle(
+      activeWorkflow === 'debate'
+        ? nextChoice.startsWith('custom:')
+          ? 'debate_split'
+          : pickBestStyleForTopic(resolved)
+        : pickBestStyleForTopic(resolved)
+    );
   }
 
   function handleAutoDraftBrief() {
     const resolved = resolveEffectiveTopic(topicFocus, winningTheme, prompt);
     setTopic(resolved);
-    const refTitles = (activeSource?.campaignRules?.referenceMaterials ?? [])
-      .slice(0, 3)
-      .map((r) => r.title.trim())
-      .filter(Boolean);
-    const refsSuffix =
-      refTitles.length > 0
-        ? isAr
-          ? ` | مراجع: ${refTitles.join('، ')}`
-          : ` | Refs: ${refTitles.join(', ')}`
-        : '';
-    const nextBrief = activeCustomTopic
-      ? `${buildBriefForCampaignTopic(activeCustomTopic, defaultSourceTitle, language)}${refsSuffix}`
-      : `${buildAutoBriefForTopic(resolved, defaultSourceTitle, language)}${refsSuffix}`;
+    const nextBrief = buildSeparatedWorkflowBrief({
+      workflow: activeWorkflow,
+      source: activeSource,
+      customTopic: activeCustomTopic,
+      language,
+      debateFallbackBrief:
+        activeWorkflow === 'debate'
+          ? buildAutoBriefForTopic(resolved, defaultSourceTitle, language)
+          : undefined,
+    });
     setPrompt(nextBrief);
-    setStyle(activeCustomTopic ? 'debate_split' : pickBestStyleForTopic(resolved));
+    setStyle(
+      activeWorkflow === 'debate'
+        ? activeCustomTopic
+          ? 'debate_split'
+          : pickBestStyleForTopic(resolved)
+        : pickBestStyleForTopic(resolved)
+    );
+    const label = activeCustomTopic
+      ? isAr
+        ? activeCustomTopic.labelAr
+        : activeCustomTopic.label
+      : isAr
+        ? TOPIC_META[resolved].labelAr
+        : TOPIC_META[resolved].label;
     onNotify(
-      isAr
-        ? `تم ملء ملخص النقاش تلقائياً لموضوع ${activeCustomTopic?.labelAr ?? TOPIC_META[resolved].labelAr}.`
-        : `Auto-drafted balanced brief for ${activeCustomTopic?.label ?? TOPIC_META[resolved].label}.`,
+      activeWorkflow === 'debate'
+        ? isAr
+          ? `تم ملء ملخص النقاش تلقائياً لموضوع ${label}.`
+          : `Auto-drafted balanced debate brief for ${label}.`
+        : activeWorkflow === 'campaign_ugc'
+          ? isAr
+            ? `تم ملء الملخص الإبداعي لحملة UGC (${label}).`
+            : `Auto-drafted UGC creative brief (${label}).`
+          : isAr
+            ? `تم ملء ملخص حملة القصّ (${label}).`
+            : `Auto-drafted Clipping campaign brief (${label}).`,
       'success'
     );
   }
@@ -1950,14 +2123,24 @@ export function VideoGeneratorModal({
     try {
       // 1. Auto-select topic focus + matching motif
       const resolvedTopic = resolveEffectiveTopic(topicFocus, winningTheme, prompt);
-      const matchedStyle = activeCustomTopic ? 'debate_split' : pickBestStyleForTopic(resolvedTopic);
+      const matchedStyle =
+        activeWorkflow === 'debate' && activeCustomTopic
+          ? 'debate_split'
+          : pickBestStyleForTopic(resolvedTopic);
       setTopic(resolvedTopic);
       setStyle(matchedStyle);
 
-      // 2. Auto-fill debate brief / excerpt
-      const nextBrief = activeCustomTopic
-        ? buildBriefForCampaignTopic(activeCustomTopic, defaultSourceTitle, language)
-        : buildAutoBriefForTopic(resolvedTopic, defaultSourceTitle, language);
+      // 2. Auto-fill workflow-specific brief (never mixes debate & campaign briefs)
+      const nextBrief = buildSeparatedWorkflowBrief({
+        workflow: activeWorkflow,
+        source: activeSource,
+        customTopic: activeCustomTopic,
+        language,
+        debateFallbackBrief:
+          activeWorkflow === 'debate'
+            ? buildAutoBriefForTopic(resolvedTopic, defaultSourceTitle, language)
+            : undefined,
+      });
       setPrompt(nextBrief);
 
       // When the loaded video already has its own audio, skip Storyboard scenes and preserve its audio
@@ -2521,44 +2704,97 @@ export function VideoGeneratorModal({
     onNotify(isAr ? `تم تحميل ${filename}` : `Downloaded ${filename}`, 'success');
   }
 
+  function buildStudioClipItem(asNewQueueItem = false): ClipItem {
+    const duration = Math.max(1, Math.round(script.durationSec));
+    const endFormatted = `00:00-${String(Math.floor(duration / 60)).padStart(2, '0')}:${String(duration % 60).padStart(2, '0')}`;
+    const campaignTags =
+      workflowTab === 'campaign'
+        ? (activeSource?.campaignRules?.requiredHashtags ?? []).filter(Boolean)
+        : ['#debate'];
+    const mergedTags = Array.from(
+      new Set([
+        ...(initialClip?.hashtags ?? []),
+        ...campaignTags,
+        activeTopicTag,
+      ].filter(Boolean))
+    ).slice(0, 6);
+
+    if (initialClip && !asNewQueueItem) {
+      return {
+        ...initialClip,
+        hook: script.hook,
+        durationSec: script.durationSec,
+        storyboardScenes: script.scenes,
+        customTopicId: activeCustomTopic?.id ?? initialClip.customTopicId,
+        customTopicLabel: activeCustomTopic?.label ?? initialClip.customTopicLabel,
+        customTopicTag: activeCustomTopic?.tag ?? initialClip.customTopicTag,
+        hashtags: mergedTags,
+      };
+    }
+
+    const srcId =
+      activeSource?.id ??
+      initialClip?.sourceId ??
+      permittedSources[0]?.id ??
+      (workflowTab === 'campaign' ? 'campaign-studio' : 'studio');
+    const srcTitle =
+      activeSource?.title ??
+      (defaultSourceTitle || 'ClipFlow Studio');
+    const defaultCaption =
+      activeWorkflow === 'campaign_ugc'
+        ? `${script.hook} ${isAr ? 'شاركني رأيك في التعليقات.' : 'Share your thoughts below.'}`
+        : activeWorkflow === 'campaign_clipping'
+          ? `${script.hook} ${srcTitle}`.trim()
+          : `${script.hook} Do you agree? Comment below`;
+
+    return {
+      id: initialClip?.id ?? `clip-${Date.now()}`,
+      sourceId: srcId,
+      sourceTitle: srcTitle,
+      topic,
+      customTopicId: activeCustomTopic?.id ?? initialClip?.customTopicId,
+      customTopicLabel: activeCustomTopic?.label ?? initialClip?.customTopicLabel,
+      customTopicTag: activeCustomTopic?.tag ?? initialClip?.customTopicTag,
+      timeRange: initialClip?.timeRange ?? endFormatted,
+      startSec: initialClip?.startSec ?? 0,
+      endSec: initialClip?.endSec ?? duration,
+      durationSec: duration,
+      hook: script.hook.trim() || srcTitle,
+      caption: initialClip?.caption?.trim() || defaultCaption,
+      transcriptSnippet:
+        script.scenes.map((s) => s.caption).join(' ').trim() ||
+        prompt.trim() ||
+        script.hook,
+      storyboardScenes: script.scenes,
+      scheduleSlot: initialClip?.scheduleSlot ?? '18:00',
+      status: initialClip?.status ?? 'review',
+      views: initialClip?.views ?? 0,
+      comments: initialClip?.comments ?? 0,
+      likes: initialClip?.likes ?? 0,
+      hashtags: mergedTags,
+      createdAt: initialClip?.createdAt ?? new Date().toISOString(),
+      campaignName:
+        workflowTab === 'campaign'
+          ? activeSource?.title ?? initialClip?.campaignName
+          : initialClip?.campaignName,
+      cpmUsd:
+        workflowTab === 'campaign'
+          ? activeSource?.campaignRules?.cpmUsd ?? initialClip?.cpmUsd
+          : initialClip?.cpmUsd,
+    };
+  }
+
+  function handleSaveClipToQueue() {
+    if (!onSaveClipToQueue) return;
+    const isEdit = Boolean(initialClip?.id);
+    const clipItem = buildStudioClipItem(true);
+    onSaveClipToQueue(clipItem, isEdit);
+  }
+
   async function handleExportPostPack() {
     setExportingPack(true);
     try {
-      const packClip: ClipItem = initialClip
-        ? {
-            ...initialClip,
-            hook: script.hook,
-            durationSec: script.durationSec,
-            storyboardScenes: script.scenes,
-            customTopicId: activeCustomTopic?.id ?? initialClip.customTopicId,
-            customTopicLabel: activeCustomTopic?.label ?? initialClip.customTopicLabel,
-            customTopicTag: activeCustomTopic?.tag ?? initialClip.customTopicTag,
-            hashtags: Array.from(new Set([...initialClip.hashtags, activeTopicTag])),
-          }
-        : {
-            id: `studio-${activeCustomTopic ? activeCustomTopic.id.replace(/^ct_/, '') : topic}-${Date.now()}`,
-            sourceId: permittedSources[0]?.id ?? 'studio',
-            sourceTitle: defaultSourceTitle || 'ClipFlow Studio',
-            topic,
-            customTopicId: activeCustomTopic?.id,
-            customTopicLabel: activeCustomTopic?.label,
-            customTopicTag: activeCustomTopic?.tag,
-            timeRange: `00:00-${String(Math.floor(script.durationSec / 60)).padStart(2, '0')}:${String(Math.round(script.durationSec % 60)).padStart(2, '0')}`,
-            startSec: 0,
-            endSec: script.durationSec,
-            durationSec: script.durationSec,
-            hook: script.hook,
-            caption: `${script.hook} Do you agree? Comment below`,
-            transcriptSnippet: script.scenes.map((s) => s.caption).join(' '),
-            storyboardScenes: script.scenes,
-            scheduleSlot: '12:00',
-            status: 'review',
-            views: 0,
-            comments: 0,
-            likes: 0,
-            hashtags: Array.from(new Set(['#debate', activeTopicTag])),
-            createdAt: new Date().toISOString(),
-          };
+      const packClip = buildStudioClipItem(false);
       const zipName = await exportClipPostPackZip(packClip, renderedBlob);
       onNotify(
         renderedBlob
@@ -2656,47 +2892,110 @@ export function VideoGeneratorModal({
         </div>
 
         <div className="overflow-y-auto p-5 space-y-4">
-          {(activeSource || permittedSources.length > 0) && (
-            <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#0D0E10]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 min-w-0 flex-1">
-                <span
-                  className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 ${
-                    activeSourceCategory === 'debate'
-                      ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-900/60'
-                      : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200/80 dark:border-purple-900/60'
+          <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#0D0E10]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+              <div
+                role="tablist"
+                aria-label={isAr ? 'نوع سير العمل' : 'Studio workflow'}
+                className="inline-flex items-center p-0.5 rounded-lg bg-neutral-200/70 dark:bg-neutral-800 shrink-0"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={workflowTab === 'debate'}
+                  onClick={() => handleWorkflowTabChange('debate')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                    workflowTab === 'debate'
+                      ? 'bg-white dark:bg-[#15171A] text-blue-700 dark:text-blue-300 shadow-xs'
+                      : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
                   }`}
                 >
-                  {activeSourceCategory === 'debate'
-                    ? isAr
-                      ? 'نقاش'
-                      : 'Debate'
-                    : isAr
-                      ? 'حملة'
-                      : 'Campaign'}
-                </span>
-                {permittedSources.length > 0 ? (
-                  <select
-                    aria-label={isAr ? 'مصدر النقاش أو الحملة' : 'Linked debate or campaign source'}
-                    value={selectedSourceId}
-                    onChange={(e) => handleSourceChange(e.target.value)}
-                    className="min-w-0 flex-1 max-w-full bg-transparent text-xs font-medium text-neutral-800 dark:text-neutral-200 focus:outline-none truncate cursor-pointer"
-                  >
-                    {permittedSources.map((s) => {
-                      const cat = classifySourceCategory(s);
-                      const prefix = cat === 'debate' ? (isAr ? '[نقاش]' : '[Debate]') : isAr ? '[حملة]' : '[Campaign]';
-                      return (
-                        <option key={s.id} value={s.id} className="bg-white dark:bg-[#15171A]">
-                          {prefix} {s.title}
-                        </option>
-                      );
-                    })}
-                  </select>
-                ) : (
-                  <span dir="auto" className="bidi-text text-neutral-700 dark:text-neutral-300 truncate">
-                    {activeSource?.title}
-                  </span>
-                )}
+                  {isAr ? `نقاشات (${debateSources.length})` : `Debates (${debateSources.length})`}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={workflowTab === 'campaign'}
+                  onClick={() => handleWorkflowTabChange('campaign')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                    workflowTab === 'campaign'
+                      ? 'bg-white dark:bg-[#15171A] text-purple-700 dark:text-purple-300 shadow-xs'
+                      : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
+                  }`}
+                >
+                  {isAr ? `حملات (${campaignSources.length})` : `Campaigns (${campaignSources.length})`}
+                </button>
               </div>
+
+              {workflowTab === 'campaign' && (
+                <div
+                  role="group"
+                  aria-label={isAr ? 'نوع الحملة' : 'Campaign type'}
+                  className="inline-flex items-center p-0.5 rounded-lg border border-purple-200/80 dark:border-purple-900/60 bg-purple-50/70 dark:bg-purple-950/30 shrink-0"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={activeCampaignKind === 'clipping'}
+                    onClick={() => handleCampaignKindChange('clipping')}
+                    className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide cursor-pointer ${
+                      activeCampaignKind === 'clipping'
+                        ? 'bg-purple-700 text-white'
+                        : 'text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900/40'
+                    }`}
+                  >
+                    {isAr ? 'قصّ' : 'Clipping'}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={activeCampaignKind === 'ugc'}
+                    onClick={() => handleCampaignKindChange('ugc')}
+                    className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide cursor-pointer ${
+                      activeCampaignKind === 'ugc'
+                        ? 'bg-amber-600 text-white'
+                        : 'text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/40'
+                    }`}
+                  >
+                    UGC
+                  </button>
+                </div>
+              )}
+
+              {visibleSources.length > 0 ? (
+                <select
+                  aria-label={
+                    workflowTab === 'debate'
+                      ? isAr
+                        ? 'مصدر النقاش'
+                        : 'Debate source'
+                      : isAr
+                        ? 'مصدر الحملة'
+                        : 'Campaign source'
+                  }
+                  value={activeSource?.id ?? ''}
+                  onChange={(e) => handleSourceChange(e.target.value)}
+                  className="min-w-0 flex-1 max-w-full bg-transparent text-xs font-medium text-neutral-800 dark:text-neutral-200 focus:outline-none truncate cursor-pointer"
+                >
+                  {visibleSources.map((s) => (
+                    <option key={s.id} value={s.id} className="bg-white dark:bg-[#15171A]">
+                      {workflowTab === 'campaign'
+                        ? `[${classifyCampaignKind(s).toUpperCase()}] ${s.title}`
+                        : s.title}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  {workflowTab === 'debate'
+                    ? isAr
+                      ? 'لا توجد مصادر نقاش مرخّصة بعد — يمكنك الكتابة يدوياً.'
+                      : 'No permitted debate sources yet — draft a brief manually.'
+                    : isAr
+                      ? 'لا توجد حملات مرخّصة بعد — أضف حملة من صفحة المصادر.'
+                      : 'No permitted campaigns yet — import one in Sources.'}
+                </span>
+              )}
+            </div>
+            {workflowTab === 'campaign' && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono shrink-0">
                 {activeSource?.campaignRules?.cpmUsd && (
                   <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
@@ -2712,8 +3011,8 @@ export function VideoGeneratorModal({
                   </span>
                 ))}
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           {studioMode === 'slideshow' ? (
             <SlideshowGeneratorPanel
@@ -2740,9 +3039,13 @@ export function VideoGeneratorModal({
                     <span className="inline-flex items-center gap-1.5">
                       <Info className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
                       {about.category === 'campaign'
-                        ? isAr
-                          ? 'عن ماذا تدور الحملة؟'
-                          : 'What this campaign is about'
+                        ? activeWorkflow === 'campaign_ugc'
+                          ? isAr
+                            ? 'عن ماذا تدور حملة UGC؟'
+                            : 'What this UGC campaign is about'
+                          : isAr
+                            ? 'عن ماذا تدور حملة القصّ؟'
+                            : 'What this clipping campaign is about'
                         : isAr
                           ? 'عن ماذا يدور النقاش؟'
                           : 'What this debate is about'}
@@ -2791,11 +3094,19 @@ export function VideoGeneratorModal({
                         : 'The loaded video already contains audio, so Storyboard scenes are skipped and the original audio is kept.'
                       : hasCampaignMedia && !preferAiWithMedia
                         ? isAr
-                          ? 'يستخدم فيديوهات أو صور الحملة مع مشاهد محلية متوازنة وصوت متزامن دون استدعاء الذكاء الاصطناعي.'
-                          : 'Uses your fetched campaign videos/photos with local balanced scenes and synced studio audio — no AI used.'
-                        : isAr
-                          ? 'يضبط التركيز على الموضوع، يكتب ملخص النقاش، يولّد 4 مشاهد محايدة، ويصنع صوت وموجة متزامنة بنقرة واحدة.'
-                          : 'Auto-picks Topic focus, drafts Debate brief, builds 4 balanced Storyboard scenes, and generates synced studio audio & waveform.'}
+                          ? 'يستخدم فيديوهات أو صور الحملة مع مشاهد محلية متزامنة دون استدعاء الذكاء الاصطناعي.'
+                          : 'Uses your fetched campaign videos/photos with local scenes and synced studio audio — no AI used.'
+                        : activeWorkflow === 'campaign_ugc'
+                          ? isAr
+                            ? 'يملأ الملخص الإبداعي لـ UGC، ينشئ 4 مشاهد للمبدع، ويصنع صوت وموجة متزامنة بنقرة واحدة.'
+                            : 'Drafts the UGC creative brief & talking points, builds 4 creator scenes, and generates synced audio & waveform.'
+                          : activeWorkflow === 'campaign_clipping'
+                            ? isAr
+                              ? 'يملأ ملخص حملة القصّ والقواعد، يبني 4 مشاهد سريعة الإيقاع، ويصنع صوت وموجة متزامنة بنقرة واحدة.'
+                              : 'Drafts the Clipping campaign brief & rules, builds 4 high-retention scenes, and generates synced audio & waveform.'
+                            : isAr
+                              ? 'يضبط التركيز على الموضوع، يكتب ملخص النقاش، يولّد 4 مشاهد محايدة، ويصنع صوت وموجة متزامنة بنقرة واحدة.'
+                              : 'Auto-picks Topic focus, drafts Debate brief, builds 4 balanced Storyboard scenes, and generates synced studio audio & waveform.'}
                   </p>
                 </div>
                 <button
@@ -2865,40 +3176,53 @@ export function VideoGeneratorModal({
                       ? `تلقائي (${winningTheme === 'any' ? 'كشف' : TOPIC_META[winningTheme].labelAr})`
                       : `Auto (${winningTheme === 'any' ? 'Detect' : winningTheme})`}
                   </option>
-                  {linkedSourceTopics.length > 0 && (
-                    <optgroup
-                      label={
-                        activeSourceCategory === 'debate'
-                          ? isAr
-                            ? 'مرتبط بهذا النقاش'
-                            : 'Linked to this debate'
-                          : isAr
-                            ? 'مرتبط بهذه الحملة'
-                            : 'Linked to this campaign'
-                      }
-                    >
-                      {linkedSourceTopics.map((ct) => (
-                        <option key={ct.id} value={`custom:${ct.id}`}>
-                          {isAr ? ct.labelAr : `${ct.label} (${ct.tag})`}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  <optgroup label={isAr ? 'المواضيع الأساسية' : 'Core themes'}>
-                    {(['cosmos', 'evolution', 'morality', 'miracles', 'other'] as TopicId[]).map((t) => (
-                      <option key={t} value={t}>
-                        {isAr ? TOPIC_META[t].labelAr : TOPIC_META[t].label}
-                      </option>
-                    ))}
-                  </optgroup>
-                  {otherCampaignTopics.length > 0 && (
-                    <optgroup label={isAr ? 'مواضيع حملات أخرى' : 'Other campaign topics'}>
-                      {otherCampaignTopics.map((ct) => (
-                        <option key={ct.id} value={`custom:${ct.id}`}>
-                          {isAr ? ct.labelAr : `${ct.label} (${ct.tag})`}
-                        </option>
-                      ))}
-                    </optgroup>
+                  {workflowTab === 'debate' ? (
+                    <>
+                      {linkedSourceTopics.length > 0 && (
+                        <optgroup label={isAr ? 'مرتبط بهذا النقاش' : 'Linked to this debate'}>
+                          {linkedSourceTopics.map((ct) => (
+                            <option key={ct.id} value={`custom:${ct.id}`}>
+                              {isAr ? ct.labelAr : `${ct.label} (${ct.tag})`}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label={isAr ? 'محاور النقاش الأساسية' : 'Core debate themes'}>
+                        {(['cosmos', 'evolution', 'morality', 'miracles', 'other'] as TopicId[]).map((t) => (
+                          <option key={t} value={t}>
+                            {isAr ? TOPIC_META[t].labelAr : TOPIC_META[t].label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </>
+                  ) : (
+                    <>
+                      {linkedSourceTopics.length > 0 && (
+                        <optgroup label={isAr ? 'مواضيع هذه الحملة' : 'Linked to this campaign'}>
+                          {linkedSourceTopics.map((ct) => (
+                            <option key={ct.id} value={`custom:${ct.id}`}>
+                              {isAr ? ct.labelAr : `${ct.label} (${ct.tag})`}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {otherCampaignTopics.length > 0 && (
+                        <optgroup label={isAr ? 'مواضيع حملات أخرى' : 'Other campaign topics'}>
+                          {otherCampaignTopics.map((ct) => (
+                            <option key={ct.id} value={`custom:${ct.id}`}>
+                              {isAr ? ct.labelAr : `${ct.label} (${ct.tag})`}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label={isAr ? 'تصنيفات عامة' : 'General categories'}>
+                        {(['cosmos', 'evolution', 'morality', 'miracles', 'other'] as TopicId[]).map((t) => (
+                          <option key={t} value={t}>
+                            {isAr ? TOPIC_META[t].labelAr : TOPIC_META[t].label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </>
                   )}
                 </select>
               </div>
@@ -3600,16 +3924,24 @@ export function VideoGeneratorModal({
               )}
             </div>
 
-            {/* Debate brief or excerpt with Auto-draft button */}
+            {/* Separated brief input: Debate vs Clipping Campaign vs UGC Campaign */}
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <label
                   htmlFor="video-prompt"
                   className="text-xs font-medium text-neutral-600 dark:text-neutral-400"
                 >
-                  {isAr
-                    ? 'ملخص النقاش أو المقتطف (لتوليد 4 مشاهد متوازنة)'
-                    : 'Debate brief or excerpt (used to generate 4 balanced scenes)'}
+                  {activeWorkflow === 'campaign_ugc'
+                    ? isAr
+                      ? 'الملخص الإبداعي لحملة UGC ونقاط الحديث (خطّاف، زاوية المبدع، دعوة للتفاعل)'
+                      : 'UGC creative brief & talking points (hook, creator angle, CTA)'
+                    : activeWorkflow === 'campaign_clipping'
+                      ? isAr
+                        ? 'ملخص حملة القصّ والقواعد (CPM، هاشتاجات، مواد مرجعية، ممنوعات)'
+                        : 'Clipping campaign brief & rules (CPM, hashtags, footage notes)'
+                      : isAr
+                        ? 'ملخص النقاش أو المقتطف (لتوليد 4 مشاهد متوازنة)'
+                        : 'Debate brief or excerpt (used to generate 4 balanced scenes)'}
                 </label>
                 <button
                   type="button"
@@ -3617,7 +3949,17 @@ export function VideoGeneratorModal({
                   className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#C2410C] dark:text-[#FB923C] hover:underline shrink-0 cursor-pointer"
                 >
                   <Wand2 className="w-3 h-3" aria-hidden="true" />
-                  {isAr ? 'توليد ملخص تلقائي' : 'Auto-draft brief'}
+                  {activeWorkflow === 'debate'
+                    ? isAr
+                      ? 'توليد ملخص النقاش'
+                      : 'Auto-draft debate brief'
+                    : activeWorkflow === 'campaign_ugc'
+                      ? isAr
+                        ? 'ملء ملخص UGC'
+                        : 'Auto-draft UGC brief'
+                      : isAr
+                        ? 'ملء ملخص القصّ'
+                        : 'Auto-draft clipping brief'}
                 </button>
               </div>
               <textarea
@@ -3639,7 +3981,13 @@ export function VideoGeneratorModal({
                   }`}
                 >
                   <Globe className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
-                  {isAr ? 'تحقق من الحقائق (Google)' : 'Fact-Check (Google)'}
+                  {activeWorkflow === 'debate'
+                    ? isAr
+                      ? 'تحقق من الحقائق (Google)'
+                      : 'Fact-Check (Google)'
+                    : isAr
+                      ? 'تحقق من قواعد/تفاصيل الحملة (Google)'
+                      : 'Verify Brand / Rules (Google)'}
                 </button>
                 <button
                   type="button"
@@ -4043,6 +4391,7 @@ export function VideoGeneratorModal({
               mp4Supported={mp4Supported}
               skipStoryboardScenes={skipStoryboardScenes}
               isAr={isAr}
+              disabled={rendering}
               onChangeTrim={(nextStart, nextEnd) => {
                 const clamped = clampTrimWindow(nextStart, nextEnd, sourceDurationSec, 1);
                 setTrimStartSec(clamped.startSec);
@@ -4063,6 +4412,56 @@ export function VideoGeneratorModal({
                   durationSec: sourceDurationSec,
                   scenes: rescaleScenesToDuration(prev.scenes, sourceDurationSec),
                 }));
+              }}
+              onSetTrimInFromPlayhead={() => {
+                const clamped = clampTrimWindow(
+                  previewTimeRef.current,
+                  activeTrim.endSec,
+                  sourceDurationSec,
+                  1
+                );
+                setTrimStartSec(clamped.startSec);
+                setTrimEndSec(clamped.endSec);
+                setDurationSec(clamped.durationSec);
+                setScript((prev) => ({
+                  ...prev,
+                  durationSec: clamped.durationSec,
+                  scenes: rescaleScenesToDuration(prev.scenes, clamped.durationSec),
+                }));
+              }}
+              onSetTrimOutFromPlayhead={() => {
+                const clamped = clampTrimWindow(
+                  activeTrim.startSec,
+                  previewTimeRef.current,
+                  sourceDurationSec,
+                  1
+                );
+                setTrimStartSec(clamped.startSec);
+                setTrimEndSec(clamped.endSec);
+                setDurationSec(clamped.durationSec);
+                setScript((prev) => ({
+                  ...prev,
+                  durationSec: clamped.durationSec,
+                  scenes: rescaleScenesToDuration(prev.scenes, clamped.durationSec),
+                }));
+              }}
+              onEvenSplitScenes={() => {
+                setScript((prev) => {
+                  const count = prev.scenes.length;
+                  if (count <= 1) return prev;
+                  const step = activeTrim.durationSec / count;
+                  return {
+                    ...prev,
+                    scenes: prev.scenes.map((scene, idx) => ({
+                      ...scene,
+                      startSec: Math.round(idx * step * 10) / 10,
+                      endSec:
+                        idx === count - 1
+                          ? Math.round(activeTrim.durationSec * 10) / 10
+                          : Math.round((idx + 1) * step * 10) / 10,
+                    })),
+                  };
+                });
               }}
               onUpdateSceneBoundary={(boundaryIdx, nextSec) => {
                 setScript((prev) => ({
@@ -4275,6 +4674,25 @@ export function VideoGeneratorModal({
                 </button>
               )}
 
+              {onSaveClipToQueue && (
+                <button
+                  type="button"
+                  id="studio-save-to-queue-btn"
+                  onClick={handleSaveClipToQueue}
+                  disabled={rendering}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg border border-emerald-300 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 disabled:opacity-50 text-emerald-800 dark:text-emerald-200 text-xs font-semibold cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  {initialClip?.id
+                    ? isAr
+                      ? 'تحديث المقطع في قائمة الانتظار'
+                      : 'Update Clip in Queue'
+                    : isAr
+                      ? 'حفظ في قائمة الانتظار (مراجعة)'
+                      : 'Save to Queue (Review)'}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={handleExportPostPack}
@@ -4303,14 +4721,14 @@ export function VideoGeneratorModal({
                       style={{ width: `${Math.max(3, Math.round(renderProgress * 100))}%` }}
                     />
                   </div>
-                  <p className="text-[11px] text-neutral-500 text-center">
+                  <p className="text-[11px] text-neutral-500 text-center font-mono tabular-nums">
                     {normalizingReels
                       ? isAr
-                        ? 'جاري تجهيز ملف MP4 لإنستغرام ريلز (المدة الكاملة)...'
-                        : 'Optimizing MP4 for Instagram Reels (full duration)...'
+                        ? `FFmpeg H.264 30fps · ${Math.round(renderProgress * 100)}% (${renderElapsedSec}s)`
+                        : `Server FFmpeg · H.264 30fps · ${Math.round(renderProgress * 100)}% (${renderElapsedSec}s)`
                       : isAr
-                        ? `جاري تسجيل الإطارات (${Math.round(renderProgress * 100)}%) — أبقِ الصفحة مفتوحة.`
-                        : `Recording frames (${Math.round(renderProgress * 100)}%) — keep tab active.`}
+                        ? `المسجل المحلي · ${Math.round(renderProgress * 100)}% (${renderElapsedSec}s) — أبقِ الصفحة مفتوحة`
+                        : `Browser recorder · ${Math.round(renderProgress * 100)}% (${renderElapsedSec}s) — keep tab active`}
                   </p>
                 </div>
               )}

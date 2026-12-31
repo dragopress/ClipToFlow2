@@ -55,8 +55,9 @@ import {
 } from '../utils/offlineFallback';
 import { evaluateClipAgainstCampaignRules } from '../utils/campaign';
 import {
-  classifySourceCategory,
+  buildSeparatedWorkflowBrief,
   getLinkedCampaignTopicsForSource,
+  resolveStudioWorkflow,
   resolveTopicFocusForSource,
 } from '../utils/sourceCategories';
 import { buildSourceCaptionExcerpt } from '../utils/slideshow';
@@ -112,6 +113,24 @@ export function NewClipModal({
     winningTheme
   );
 
+  const initialWorkflow = resolveStudioWorkflow(initialSourceObj);
+  const initialDefaultHook =
+    initialWorkflow === 'debate'
+      ? GOOD_HOOK_EXAMPLES[0]
+      : initialWorkflow === 'campaign_ugc'
+        ? isAr
+          ? 'شنو أول ملاحظة لاحظتها ملي جربت هاد المنتج؟'
+          : 'What stood out first when I tested this?'
+        : isAr
+          ? 'شنو هي اللحظة اللي تستاهل المشاهدة فهاد المقطع؟'
+          : 'Which moment in this clip deserves your attention?';
+  const initialDefaultCaption =
+    initialWorkflow === 'debate'
+      ? `Two clear perspectives on this question in 34 seconds. ${DEFAULT_CTA}`
+      : initialWorkflow === 'campaign_ugc'
+        ? `${initialSourceObj?.title ? `${initialSourceObj.title} — ` : ''}Quick creator breakdown. ${DEFAULT_CTA}`
+        : `${initialSourceObj?.title ? `${initialSourceObj.title} — ` : ''}Highlight clip ready for campaign review.`;
+
   const [sourceId, setSourceId] = useState(initialSourceId);
   const [topic, setTopic] = useState<TopicId>(
     editingClip?.topic ??
@@ -122,11 +141,8 @@ export function NewClipModal({
   );
   const [startSec, setStartSec] = useState(editingClip?.startSec ?? 842);
   const [durationSec, setDurationSec] = useState(editingClip?.durationSec ?? 34);
-  const [hook, setHook] = useState(editingClip?.hook ?? GOOD_HOOK_EXAMPLES[0]);
-  const [caption, setCaption] = useState(
-    editingClip?.caption ??
-      `Two clear perspectives on this question in 34 seconds. ${DEFAULT_CTA}`
-  );
+  const [hook, setHook] = useState(editingClip?.hook ?? initialDefaultHook);
+  const [caption, setCaption] = useState(editingClip?.caption ?? initialDefaultCaption);
   const [transcript, setTranscript] = useState(
     () =>
       editingClip?.transcriptSnippet ??
@@ -210,8 +226,8 @@ export function NewClipModal({
     () => sources.find((s) => s.id === sourceId) ?? null,
     [sources, sourceId]
   );
-  const selectedSourceCategory = useMemo(
-    () => (selectedSource ? classifySourceCategory(selectedSource) : 'debate'),
+  const selectedWorkflow = useMemo(
+    () => resolveStudioWorkflow(selectedSource),
     [selectedSource]
   );
   const linkedSourceTopics = useMemo(
@@ -227,6 +243,7 @@ export function NewClipModal({
     setSourceId(nextId);
     const nextSrc = sources.find((s) => s.id === nextId) ?? null;
     if (!nextSrc) return;
+    const nextWf = resolveStudioWorkflow(nextSrc);
     const linked = resolveTopicFocusForSource(nextSrc, campaignTopics, winningTheme);
     setPackTopicFocusChoice(linked.choice);
     setTopicFocusAutoLinked(linked.isAutoLinked);
@@ -245,6 +262,22 @@ export function NewClipModal({
     );
     setTranscript(autoExcerpt);
     setTranscriptAutoLinked(true);
+    if (!isEdit) {
+      const reqTags = (nextSrc.campaignRules?.requiredHashtags ?? []).filter(Boolean);
+      setPackHashtags(reqTags);
+      if (nextWf === 'campaign_ugc') {
+        setCaption(
+          `${nextSrc.title} — ${isAr ? 'مراجعة سريعة وتجربة مباشرة.' : 'Quick creator breakdown.'} ${DEFAULT_CTA}`
+        );
+      } else if (nextWf === 'campaign_clipping') {
+        setCaption(
+          `${nextSrc.title} — ${isAr ? 'أبرز لحظة جاهزة لحملة القصّ.' : 'Highlight clip ready for campaign review.'}`
+        );
+      } else {
+        setCaption(`Two clear perspectives on this question in ${durationSec} seconds. ${DEFAULT_CTA}`);
+      }
+      setCampaignName(nextWf === 'debate' ? '' : nextSrc.title);
+    }
     setDraftError(null);
   }
 
@@ -449,7 +482,9 @@ export function NewClipModal({
         typeof payload.instagramCaption === 'string' ? payload.instagramCaption.trim() : '';
       const nextHashtags = Array.isArray(payload.hashtags)
         ? payload.hashtags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-        : ['#debate', TOPIC_META[nextTopic].tag];
+        : selectedWorkflow === 'debate'
+          ? ['#debate', TOPIC_META[nextTopic].tag]
+          : (selectedSource?.campaignRules?.requiredHashtags ?? []).filter(Boolean);
       const nextScenes = normalizeContentPackScenes(
         payload.storyboardScenes,
         durationSec,
@@ -606,7 +641,10 @@ export function NewClipModal({
         const baseTags =
           packHashtags.length > 0
             ? packHashtags
-            : editingClip?.hashtags ?? ['#debate', TOPIC_META[topic].tag];
+            : editingClip?.hashtags ??
+              (selectedWorkflow === 'debate'
+                ? ['#debate', TOPIC_META[topic].tag]
+                : (selectedSource?.campaignRules?.requiredHashtags ?? []).filter(Boolean));
         return customTopic
           ? Array.from(new Set([customTopic.tag, ...baseTags])).slice(0, 6)
           : baseTags;
@@ -752,13 +790,17 @@ export function NewClipModal({
                     {linkedSourceTopics.length > 0 && (
                       <optgroup
                         label={
-                          selectedSourceCategory === 'debate'
+                          selectedWorkflow === 'debate'
                             ? isAr
                               ? 'مرتبط بهذا النقاش'
                               : 'Linked to this debate'
-                            : isAr
-                              ? 'مرتبط بهذه الحملة'
-                              : 'Linked to this campaign'
+                            : selectedWorkflow === 'campaign_ugc'
+                              ? isAr
+                                ? 'مرتبط بحملة UGC هذه'
+                                : 'Linked to this UGC campaign'
+                              : isAr
+                                ? 'مرتبط بحملة القصّ هذه'
+                                : 'Linked to this clipping campaign'
                         }
                       >
                         {linkedSourceTopics.map((ct) => (
@@ -789,7 +831,17 @@ export function NewClipModal({
                 <div className="sm:col-span-2">
                   <div className="flex items-center justify-between gap-2 mb-1">
                     <label htmlFor="pack-brief" className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400">
-                      {isAr ? 'زاوية أو ملخص النقاش (اختياري)' : 'Optional debate angle / brief'}
+                      {selectedWorkflow === 'debate'
+                        ? isAr
+                          ? 'زاوية أو ملخص النقاش (اختياري)'
+                          : 'Optional debate angle / brief'
+                        : selectedWorkflow === 'campaign_ugc'
+                          ? isAr
+                            ? 'الملخص الإبداعي لحملة UGC'
+                            : 'UGC creative brief / talking points'
+                          : isAr
+                            ? 'ملخص حملة القصّ والقواعد'
+                            : 'Clipping campaign brief / rules'}
                     </label>
                     <button
                       type="button"
@@ -800,8 +852,18 @@ export function NewClipModal({
                             : winningTheme !== 'any'
                               ? winningTheme
                               : topic;
+                        const activeCustom = campaignTopics.find((ct) => ct.id === customTopicId) ?? null;
                         setPackBrief(
-                          buildAutoBriefForTopic(t, selectedSource?.title ?? '', draftLang)
+                          buildSeparatedWorkflowBrief({
+                            workflow: selectedWorkflow,
+                            source: selectedSource,
+                            customTopic: activeCustom,
+                            language: draftLang,
+                            debateFallbackBrief:
+                              selectedWorkflow === 'debate'
+                                ? buildAutoBriefForTopic(t, selectedSource?.title ?? '', draftLang)
+                                : undefined,
+                          })
                         );
                       }}
                       className="text-[10px] font-semibold text-[#C2410C] dark:text-[#FB923C] hover:underline shrink-0 cursor-pointer"
@@ -816,9 +878,17 @@ export function NewClipModal({
                     value={packBrief}
                     onChange={(e) => setPackBrief(e.target.value)}
                     placeholder={
-                      isAr
-                        ? 'مثال: توازن قوانين الكون مقابل فرضية الأكوان المتعددة'
-                        : 'e.g. Fine-tuning of physics vs multiverse hypothesis'
+                      selectedWorkflow === 'debate'
+                        ? isAr
+                          ? 'مثال: توازن قوانين الكون مقابل فرضية الأكوان المتعددة'
+                          : 'e.g. Fine-tuning of physics vs multiverse hypothesis'
+                        : selectedWorkflow === 'campaign_ugc'
+                          ? isAr
+                            ? 'مثال: خطّاف مباشر للكاميرا + تجربة سريعة + دعوة للتفاعل'
+                            : 'e.g. Direct-to-camera hook + personal walkthrough + CTA'
+                          : isAr
+                            ? 'مثال: أقوى لحظة 30 ثانية + الهاشتاجات المطلوبة'
+                            : 'e.g. High-retention 30s highlight + required hashtags'
                     }
                     className="bidi-text w-full px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#0D0E10] text-xs text-neutral-900 dark:text-neutral-100"
                   />
@@ -859,8 +929,17 @@ export function NewClipModal({
                         ]
                       : permittedSources
                     ).map((s) => {
-                      const cat = classifySourceCategory(s);
-                      const prefix = cat === 'debate' ? (isAr ? '[نقاش]' : '[Debate]') : isAr ? '[حملة]' : '[Campaign]';
+                      const wf = resolveStudioWorkflow(s);
+                      const prefix =
+                        wf === 'debate'
+                          ? isAr
+                            ? '[نقاش]'
+                            : '[Debate]'
+                          : wf === 'campaign_ugc'
+                            ? '[UGC]'
+                            : isAr
+                              ? '[قصّ]'
+                              : '[CLIPPING]';
                       return (
                         <option key={s.id} value={s.id}>
                           {prefix} {s.title}
@@ -896,13 +975,17 @@ export function NewClipModal({
                   {linkedSourceTopics.length > 0 && (
                     <optgroup
                       label={
-                        selectedSourceCategory === 'debate'
+                        selectedWorkflow === 'debate'
                           ? isAr
                             ? 'مرتبط بهذا النقاش'
                             : 'Linked to this debate'
-                          : isAr
-                            ? 'مرتبط بهذه الحملة'
-                            : 'Linked to this campaign'
+                          : selectedWorkflow === 'campaign_ugc'
+                            ? isAr
+                              ? 'مرتبط بحملة UGC هذه'
+                              : 'Linked to this UGC campaign'
+                            : isAr
+                              ? 'مرتبط بحملة القصّ هذه'
+                              : 'Linked to this clipping campaign'
                       }
                     >
                       {linkedSourceTopics.map((ct) => (
@@ -1425,8 +1508,22 @@ export function NewClipModal({
                 <div className="px-3 pb-3 space-y-2 border-t border-neutral-200/70 dark:border-neutral-800 pt-2.5">
                   {storyboardScenes.length === 0 ? (
                     <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                      {isAr ? 'اضغط ملء الكل تلقائياً لتوليد 4 مشاهد متوازنة.' : (
-                        <>Click <strong>Auto-fill All</strong> above to generate 4 balanced scenes (Hook, Side A, Side B, Your View).</>
+                      {selectedWorkflow === 'debate' ? (
+                        isAr ? (
+                          'اضغط ملء الكل تلقائياً لتوليد 4 مشاهد متوازنة.'
+                        ) : (
+                          <>Click <strong>Auto-fill All</strong> above to generate 4 balanced scenes (Hook, Side A, Side B, Your View).</>
+                        )
+                      ) : selectedWorkflow === 'campaign_ugc' ? (
+                        isAr ? (
+                          'اضغط ملء الكل تلقائياً لتوليد 4 لقطات لفيديو UGC الأصلي.'
+                        ) : (
+                          <>Click <strong>Auto-fill All</strong> above to generate 4 UGC creator beats (Hook, Story/Insight, Proof/Demo, CTA).</>
+                        )
+                      ) : isAr ? (
+                        'اضغط ملء الكل تلقائياً لتوليد 4 لقطات قصّ عالية الاحتفاظ.'
+                      ) : (
+                        <>Click <strong>Auto-fill All</strong> above to generate 4 high-retention clip beats (Hook, Context, Peak Moment, CTA).</>
                       )}
                     </p>
                   ) : (
@@ -1552,7 +1649,10 @@ export function NewClipModal({
                         hashtags:
                           packHashtags.length > 0
                             ? packHashtags
-                            : editingClip?.hashtags ?? ['#debate', TOPIC_META[topic].tag],
+                            : editingClip?.hashtags ??
+                              (selectedWorkflow === 'debate'
+                                ? ['#debate', TOPIC_META[topic].tag]
+                                : (selectedSource?.campaignRules?.requiredHashtags ?? []).filter(Boolean)),
                         createdAt: editingClip?.createdAt ?? new Date().toISOString(),
                         episodeTranscript: episodeTranscript.trim() || undefined,
                         storyboardScenes:

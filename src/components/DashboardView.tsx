@@ -6,6 +6,8 @@ import {
   CalendarDays,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   Download,
@@ -78,8 +80,15 @@ import { PublishClipModal } from './PublishClipModal';
 import { QuickShareModal } from './QuickShareModal';
 import { ReelPreview } from './ReelPreview';
 import { SwipeableClipCard } from './SwipeableClipCard';
-import { WhopSyncCard } from './WhopSyncCard';
+import { RewardsSyncCard } from './RewardsSyncCard';
+import type { CrClipSyncUpdate } from '../utils/rewardsHelpers';
 import type { WhopClipSyncUpdate } from '../utils/whopHelpers';
+import {
+  findBlockingComplianceBadges,
+  resolveClipWorkflow,
+  resolveStudioWorkflow,
+  type StudioWorkflow,
+} from '../utils/sourceCategories';
 
 interface DashboardViewProps {
   clips: ClipItem[];
@@ -121,6 +130,7 @@ interface DashboardViewProps {
   ) => void;
   onUpdateClipAutoTags?: (clipId: string, autoTags: ClipAutoTagResult) => void;
   onApplyWhopUpdates?: (updates: WhopClipSyncUpdate[]) => void;
+  onApplyCrUpdates?: (updates: CrClipSyncUpdate[]) => void;
   onDeleteClip: (clipId: string) => void;
   onNavigate: (screen: AppScreen) => void;
   onNotify: (message: string, level?: 'info' | 'success' | 'error') => void;
@@ -167,6 +177,7 @@ export function DashboardView({
   onUpdateClipPublishStatus,
   onUpdateClipAutoTags,
   onApplyWhopUpdates,
+  onApplyCrUpdates,
   onDeleteClip,
   onNavigate,
   onNotify,
@@ -177,30 +188,13 @@ export function DashboardView({
   const [batchPublishOpen, setBatchPublishOpen] = useState(false);
   const [quickShareClip, setQuickShareClip] = useState<ClipItem | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'review' | 'scheduled' | 'published' | 'rejected'>('all');
-  const [queueView, setQueueView] = useState<'list' | 'calendar'>('list');
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [publishingClipId, setPublishingClipId] = useState<string | null>(null);
-  const [permalinkInput, setPermalinkInput] = useState('');
-  const [campaignInput, setCampaignInput] = useState('');
-  const [cpmInput, setCpmInput] = useState('');
-  const [permalinkError, setPermalinkError] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [exportingClipId, setExportingClipId] = useState<string | null>(null);
-  const [isExportingBatchPack, setIsExportingBatchPack] = useState(false);
-  const [batchRenderState, setBatchRenderState] = useState<{
-    active: boolean;
-    currentIdx: number;
-    total: number;
-    currentHook: string;
-    itemProgress: number;
-  } | null>(null);
-  const batchAbortRef = useRef<AbortController | null>(null);
-  const [decisionByClip, setDecisionByClip] = useState<Record<string, AiDecisionVerdict>>({});
-  const [scoringClipId, setScoringClipId] = useState<string | null>(null);
-  const [taggingClipId, setTaggingClipId] = useState<string | null>(null);
+  const [submittingCrId, setSubmittingCrId] = useState<string | null>(null);
 
-  async function handleAutoTagClip(clip: ClipItem) {
+  const [confirmedSubmitOverrideIds, setConfirmedSubmitOverrideIds] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  async function runAutoTagRequest(clip: ClipItem): Promise<ClipAutoTagResult | null> {
     setTaggingClipId(clip.id);
     try {
       const matchedSource = sources.find((s) => s.id === clip.sourceId);
@@ -225,16 +219,127 @@ export function DashboardView({
         throw new Error(payload.error || `Auto-tagging failed (HTTP ${res.status}).`);
       }
       onUpdateClipAutoTags?.(clip.id, payload.autoTags);
-      onNotify(
-        isAr
-          ? `تم تحليل النص وإضافة ${payload.autoTags.campaignTags.length} وسوم و${payload.autoTags.complianceBadges.length} شارات امتثال.`
-          : `Auto-tagged ${payload.autoTags.campaignTags.length} campaign tag(s) & ${payload.autoTags.complianceBadges.length} compliance badge(s).`,
-        'success'
-      );
+      return payload.autoTags;
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Auto-tagging failed.', 'error');
+      return null;
     } finally {
       setTaggingClipId(null);
+    }
+  }
+
+  async function handleSubmitClipToCr(clip: ClipItem) {
+    if (!clip.permalink) {
+      onNotify(
+        isAr ? 'أضف رابط الفيديو المنشور أولاً قبل التسليم.' : 'Add a published permalink URL before submitting to Content Rewards.',
+        'info'
+      );
+      return;
+    }
+    if (submittingCrId || taggingClipId === clip.id) return;
+
+    // Auto-run tagging & compliance checks before submitting if not analyzed yet
+    let effectiveTags = clip.autoTags ?? null;
+    if (!effectiveTags) {
+      onNotify(
+        isAr
+          ? 'جاري تحليل الوسوم وفحص الامتثال تلقائياً قبل التسليم...'
+          : 'Auto-running tagging & compliance checks before submit...',
+        'info'
+      );
+      effectiveTags = await runAutoTagRequest(clip);
+    }
+
+    const blockingBadges = findBlockingComplianceBadges(effectiveTags?.complianceBadges);
+    if (blockingBadges.length > 0 && !confirmedSubmitOverrideIds.has(clip.id)) {
+      setConfirmedSubmitOverrideIds((prev) => {
+        const next = new Set(prev);
+        next.add(clip.id);
+        return next;
+      });
+      const labels = blockingBadges.map((b) => b.label).join(', ');
+      onNotify(
+        isAr
+          ? `تحذير امتثال (${labels}). راجع المقطع ثم اضغط «تسليم لـ CR» مجدداً للتأكيد.`
+          : `Compliance check flagged: ${labels}. Review the clip, then click Submit to CR again to confirm.`,
+        'info'
+      );
+      return;
+    }
+
+    setSubmittingCrId(clip.id);
+    const linkedSource = sources.find((s) => s.id === clip.sourceId);
+    try {
+      const res = await fetch('/api/cr/submit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          campaignUrl: linkedSource?.url,
+          campaignName: clip.campaignName || linkedSource?.title,
+          permalink: clip.permalink,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as { error?: string; ok?: boolean } | null;
+      if (!res.ok || !data?.ok) {
+        onNotify(
+          data?.error || (isAr ? 'تعذر إرسال المقطع إلى Content Rewards.' : 'Could not submit clip to Content Rewards.'),
+          'error'
+        );
+        return;
+      }
+      setConfirmedSubmitOverrideIds((prev) => {
+        const next = new Set(prev);
+        next.delete(clip.id);
+        return next;
+      });
+      onUpdateSubmissionStatus(clip.id, 'submitted');
+      onNotify(
+        isAr ? 'تم إرسال الرابط إلى حملة Content Rewards بنجاح.' : 'Submitted clip link to Content Rewards campaign.',
+        'success'
+      );
+    } catch {
+      onNotify(
+        isAr ? 'خطأ في الشبكة أثناء الإرسال.' : 'Network error while submitting to Content Rewards.',
+        'error'
+      );
+    } finally {
+      setSubmittingCrId(null);
+    }
+  }
+  const [statusFilter, setStatusFilter] = useState<'all' | 'review' | 'scheduled' | 'published' | 'rejected'>('all');
+  const [workflowFilter, setWorkflowFilter] = useState<'all' | StudioWorkflow>('all');
+  const [collapsedSections, setCollapsedSections] = useState<Partial<Record<StudioWorkflow, boolean>>>({});
+  const [queueView, setQueueView] = useState<'list' | 'calendar'>('list');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [publishingClipId, setPublishingClipId] = useState<string | null>(null);
+  const [permalinkInput, setPermalinkInput] = useState('');
+  const [campaignInput, setCampaignInput] = useState('');
+  const [cpmInput, setCpmInput] = useState('');
+  const [permalinkError, setPermalinkError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [exportingClipId, setExportingClipId] = useState<string | null>(null);
+  const [isExportingBatchPack, setIsExportingBatchPack] = useState(false);
+  const [batchRenderState, setBatchRenderState] = useState<{
+    active: boolean;
+    currentIdx: number;
+    total: number;
+    currentHook: string;
+    itemProgress: number;
+  } | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const [decisionByClip, setDecisionByClip] = useState<Record<string, AiDecisionVerdict>>({});
+  const [scoringClipId, setScoringClipId] = useState<string | null>(null);
+  const [taggingClipId, setTaggingClipId] = useState<string | null>(null);
+
+  async function handleAutoTagClip(clip: ClipItem) {
+    const autoTags = await runAutoTagRequest(clip);
+    if (autoTags) {
+      onNotify(
+        isAr
+          ? `تم تحليل النص وإضافة ${autoTags.campaignTags.length} وسوم و${autoTags.complianceBadges.length} شارات امتثال.`
+          : `Auto-tagged ${autoTags.campaignTags.length} campaign tag(s) & ${autoTags.complianceBadges.length} compliance badge(s).`,
+        'success'
+      );
     }
   }
 
@@ -294,23 +399,57 @@ export function DashboardView({
     return () => window.clearInterval(id);
   }, [hasActiveCountdown]);
 
+  const workflowCounts = useMemo(() => {
+    let debate = 0;
+    let campaign_clipping = 0;
+    let campaign_ugc = 0;
+    for (const c of clips) {
+      const wf = resolveClipWorkflow(c, sources);
+      if (wf === 'campaign_ugc') campaign_ugc += 1;
+      else if (wf === 'campaign_clipping') campaign_clipping += 1;
+      else debate += 1;
+    }
+    return { all: clips.length, debate, campaign_clipping, campaign_ugc };
+  }, [clips, sources]);
+
   const counts = useMemo(() => {
+    const scoped =
+      workflowFilter === 'all'
+        ? clips
+        : clips.filter((c) => resolveClipWorkflow(c, sources) === workflowFilter);
     return {
-      all: clips.length,
-      review: clips.filter((c) => c.status === 'review').length,
-      scheduled: clips.filter((c) => c.status === 'scheduled').length,
-      published: clips.filter((c) => c.status === 'published').length,
-      rejected: clips.filter((c) => c.status === 'rejected').length,
+      all: scoped.length,
+      review: scoped.filter((c) => c.status === 'review').length,
+      scheduled: scoped.filter((c) => c.status === 'scheduled').length,
+      published: scoped.filter((c) => c.status === 'published').length,
+      rejected: scoped.filter((c) => c.status === 'rejected').length,
     };
-  }, [clips]);
+  }, [clips, sources, workflowFilter]);
 
   const payoutSummary = useMemo(() => computePayoutSummary(clips), [clips]);
   const deadlineAlerts = useMemo(() => computeDeadlineAlerts(clips, nowMs), [clips, nowMs]);
 
   const visibleClips = useMemo(() => {
-    if (statusFilter === 'all') return clips;
-    return clips.filter((c) => c.status === statusFilter);
-  }, [clips, statusFilter]);
+    return clips.filter((c) => {
+      if (workflowFilter !== 'all' && resolveClipWorkflow(c, sources) !== workflowFilter) {
+        return false;
+      }
+      if (statusFilter !== 'all' && c.status !== statusFilter) return false;
+      return true;
+    });
+  }, [clips, sources, statusFilter, workflowFilter]);
+
+  const groupedVisibleClips = useMemo(() => {
+    const buckets: Record<StudioWorkflow, ClipItem[]> = {
+      debate: [],
+      campaign_clipping: [],
+      campaign_ugc: [],
+    };
+    for (const c of visibleClips) {
+      buckets[resolveClipWorkflow(c, sources)].push(c);
+    }
+    return buckets;
+  }, [visibleClips, sources]);
 
   const calendarDays = useMemo(() => {
     const labelsEn = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -703,11 +842,12 @@ export function DashboardView({
         </div>
       </section>
 
-      {/* Whop Content Rewards Sync */}
-      <WhopSyncCard
+      {/* Unified Content Rewards & Whop Payouts Sync */}
+      <RewardsSyncCard
         clips={clips}
         uiLanguage={uiLanguage}
         onApplyWhopUpdates={onApplyWhopUpdates}
+        onApplyCrUpdates={onApplyCrUpdates}
         onNotify={onNotify}
       />
 
@@ -808,6 +948,52 @@ export function DashboardView({
                   + {copy.newClip}
                 </button>
               </div>
+            </div>
+
+            {/* Content Type Filter Bar (Debates / Clipping / UGC) */}
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-neutral-900 overflow-x-auto">
+              {([
+                {
+                  id: 'all',
+                  label: isAr ? 'الكل' : 'All types',
+                  activeClass: 'bg-white dark:bg-[#1D2025] text-neutral-900 dark:text-white shadow-xs',
+                },
+                {
+                  id: 'debate',
+                  label: isAr ? 'نقاشات' : 'Debates',
+                  activeClass: 'bg-blue-600 text-white shadow-xs',
+                },
+                {
+                  id: 'campaign_clipping',
+                  label: isAr ? 'قصّ' : 'Clipping',
+                  activeClass: 'bg-purple-600 text-white shadow-xs',
+                },
+                {
+                  id: 'campaign_ugc',
+                  label: 'UGC',
+                  activeClass: 'bg-amber-600 text-white shadow-xs',
+                },
+              ] as const).map((tab) => {
+                const active = workflowFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setWorkflowFilter(tab.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      active
+                        ? tab.activeClass
+                        : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {tab.label}{' '}
+                    <span className="font-mono tabular-nums opacity-75">
+                      {workflowCounts[tab.id]}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
 
             {/* Interactive Lifecycle Filter Tabs */}
@@ -1056,13 +1242,74 @@ export function DashboardView({
               </button>
             </div>
           ) : (
-            <div className="divide-y divide-neutral-200/80 dark:divide-neutral-800/80">
+            <div>
               {(statusFilter === 'all' || statusFilter === 'review') && (
-                <div className="md:hidden px-5 py-2 text-[11px] text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0D0E10]/60">
+                <div className="md:hidden px-5 py-2 text-[11px] text-neutral-500 dark:text-neutral-400 bg-neutral-50/70 dark:bg-[#0D0E10]/60 border-b border-neutral-200/70 dark:border-neutral-800/70">
                   {copy.swipeHint}
                 </div>
               )}
-              {visibleClips.map((clip) => {
+              {([
+                {
+                  id: 'debate' as StudioWorkflow,
+                  label: isAr ? 'النقاشات' : 'Debates',
+                  badgeLabel: isAr ? 'نقاش' : 'Debate',
+                  dotClass: 'bg-blue-500',
+                  badgeClass:
+                    'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-900/60',
+                  emptyLabel: isAr ? 'لا توجد مقاطع نقاش ضمن هذا الفلتر.' : 'No debate clips match this filter.',
+                },
+                {
+                  id: 'campaign_clipping' as StudioWorkflow,
+                  label: isAr ? 'حملات القصّ (Clipping)' : 'Clipping Campaigns',
+                  badgeLabel: isAr ? 'قصّ' : 'Clipping',
+                  dotClass: 'bg-purple-500',
+                  badgeClass:
+                    'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200/80 dark:border-purple-900/60',
+                  emptyLabel: isAr ? 'لا توجد مقاطع قصّ ضمن هذا الفلتر.' : 'No clipping campaign clips match this filter.',
+                },
+                {
+                  id: 'campaign_ugc' as StudioWorkflow,
+                  label: isAr ? 'حملات UGC' : 'UGC Campaigns',
+                  badgeLabel: 'UGC',
+                  dotClass: 'bg-amber-500',
+                  badgeClass:
+                    'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-900/60',
+                  emptyLabel: isAr ? 'لا توجد مقاطع UGC ضمن هذا الفلتر.' : 'No UGC campaign clips match this filter.',
+                },
+              ]).filter((sec) => workflowFilter === 'all' || workflowFilter === sec.id).map((sec) => {
+                const sectionClips = groupedVisibleClips[sec.id];
+                const isCollapsed = Boolean(collapsedSections[sec.id]);
+                return (
+                  <div key={sec.id} className="border-b border-neutral-200/80 dark:border-neutral-800/80 last:border-b-0">
+                    <button
+                      type="button"
+                      aria-expanded={!isCollapsed}
+                      onClick={() =>
+                        setCollapsedSections((prev) => ({ ...prev, [sec.id]: !prev[sec.id] }))
+                      }
+                      className="w-full px-5 py-2.5 bg-neutral-50/90 dark:bg-[#0D0E10]/80 hover:bg-neutral-100/80 dark:hover:bg-neutral-900/70 flex items-center justify-between gap-2 text-start transition-colors cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-2 text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3.5 h-3.5 text-neutral-400" aria-hidden="true" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 text-neutral-400" aria-hidden="true" />
+                        )}
+                        <span className={`w-2 h-2 rounded-full ${sec.dotClass}`} aria-hidden="true" />
+                        <span>{sec.label}</span>
+                      </span>
+                      <span className="font-mono text-[11px] font-semibold tabular-nums text-neutral-500 dark:text-neutral-400">
+                        {sectionClips.length}
+                      </span>
+                    </button>
+                    {!isCollapsed && (
+                      sectionClips.length === 0 ? (
+                        <div className="px-5 py-3.5 text-xs text-neutral-500 dark:text-neutral-400">
+                          {sec.emptyLabel}
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-neutral-200/70 dark:divide-neutral-800/70">
+              {sectionClips.map((clip) => {
                 const isPublishing = publishingClipId === clip.id;
                 const safePermalink = clip.permalink && isSafeHttpUrl(clip.permalink) ? clip.permalink : null;
                 const isChecked = selectedIds.has(clip.id);
@@ -1098,6 +1345,11 @@ export function DashboardView({
                         />
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-neutral-500 dark:text-neutral-400 font-mono tabular-nums">
+                            <span
+                              className={`font-sans inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide ${sec.badgeClass}`}
+                            >
+                              {sec.badgeLabel}
+                            </span>
                             <span className="inline-flex items-center gap-1 font-semibold text-neutral-900 dark:text-neutral-100">
                               <Clock className="w-3.5 h-3.5 text-[#E8590C]" aria-hidden="true" />
                               {clip.scheduleSlot}
@@ -1303,20 +1555,51 @@ export function DashboardView({
                           })()}
                         </div>
 
-                        <select
-                          aria-label={`Submission status for ${clip.hook}`}
-                          value={clip.submissionStatus ?? 'not_submitted'}
-                          onChange={(e) =>
-                            onUpdateSubmissionStatus(clip.id, e.target.value as SubmissionStatus)
-                          }
-                          className="px-2 py-1 rounded border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-[11px] font-medium text-neutral-800 dark:text-neutral-200"
-                        >
-                          <option value="not_submitted">{copy.submissionStatusNotSubmitted}</option>
-                          <option value="submitted">{copy.submissionStatusSubmitted}</option>
-                          <option value="approved">{copy.submissionStatusApproved}</option>
-                          <option value="paid">{copy.submissionStatusPaid}</option>
-                          <option value="rejected">{copy.submissionStatusRejected}</option>
-                        </select>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {(clip.submissionStatus ?? 'not_submitted') === 'not_submitted' && clip.permalink && (
+                            <button
+                              type="button"
+                              disabled={submittingCrId === clip.id || taggingClipId === clip.id}
+                              onClick={() => void handleSubmitClipToCr(clip)}
+                              className={`inline-flex items-center gap-1 rounded disabled:opacity-50 px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer ${
+                                confirmedSubmitOverrideIds.has(clip.id)
+                                  ? 'bg-amber-600 hover:bg-amber-700'
+                                  : 'bg-[#E8590C] hover:bg-[#D04E09]'
+                              }`}
+                            >
+                              {submittingCrId === clip.id || taggingClipId === clip.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Send className="w-3 h-3" aria-hidden="true" />
+                              )}
+                              {taggingClipId === clip.id
+                                ? isAr
+                                  ? 'فحص الامتثال...'
+                                  : 'Checking...'
+                                : confirmedSubmitOverrideIds.has(clip.id)
+                                  ? isAr
+                                    ? 'تأكيد التسليم'
+                                    : 'Confirm Submit'
+                                  : isAr
+                                    ? 'تسليم لـ CR'
+                                    : 'Submit to CR'}
+                            </button>
+                          )}
+                          <select
+                            aria-label={`Submission status for ${clip.hook}`}
+                            value={clip.submissionStatus ?? 'not_submitted'}
+                            onChange={(e) =>
+                              onUpdateSubmissionStatus(clip.id, e.target.value as SubmissionStatus)
+                            }
+                            className="px-2 py-1 rounded border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-[11px] font-medium text-neutral-800 dark:text-neutral-200"
+                          >
+                            <option value="not_submitted">{copy.submissionStatusNotSubmitted}</option>
+                            <option value="submitted">{copy.submissionStatusSubmitted}</option>
+                            <option value="approved">{copy.submissionStatusApproved}</option>
+                            <option value="paid">{copy.submissionStatusPaid}</option>
+                            <option value="rejected">{copy.submissionStatusRejected}</option>
+                          </select>
+                        </div>
                       </div>
                     )}
 
@@ -1501,6 +1784,12 @@ export function DashboardView({
                   </SwipeableClipCard>
                 );
               })}
+                        </div>
+                      )
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -1521,21 +1810,28 @@ export function DashboardView({
                   ? sources.find((s) => s.id === weeklyThemeSourceId) ?? null
                   : null;
                 if (!linkedSource) return null;
-                const isCamp =
-                  linkedSource.category === 'campaign' ||
-                  linkedSource.id.toLowerCase().startsWith('cr') ||
-                  /contentrewards|whop\.com/i.test(linkedSource.url);
+                const linkedWf = resolveStudioWorkflow(linkedSource);
                 return (
                   <div className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-neutral-600 dark:text-neutral-300 max-w-full">
                     <Link2 className="w-3 h-3 text-[#E8590C] shrink-0" aria-hidden="true" />
                     <span
                       className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase shrink-0 ${
-                        isCamp
-                          ? 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300'
-                          : 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                        linkedWf === 'campaign_ugc'
+                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300'
+                          : linkedWf === 'campaign_clipping'
+                            ? 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300'
+                            : 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
                       }`}
                     >
-                      {isCamp ? (isAr ? 'حملة' : 'Campaign') : isAr ? 'نقاش' : 'Debate'}
+                      {linkedWf === 'campaign_ugc'
+                        ? 'UGC'
+                        : linkedWf === 'campaign_clipping'
+                          ? isAr
+                            ? 'قصّ'
+                            : 'Clipping'
+                          : isAr
+                            ? 'نقاش'
+                            : 'Debate'}
                     </span>
                     <span dir="auto" className="bidi-text truncate font-medium">
                       {linkedSource.title}

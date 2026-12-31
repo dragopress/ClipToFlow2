@@ -21,7 +21,13 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { ClipItem, CustomTopic, SourceItem, SourceStatus } from '../types/clipflow';
+import type {
+  CampaignKind,
+  ClipItem,
+  CustomTopic,
+  SourceItem,
+  SourceStatus,
+} from '../types/clipflow';
 import {
   type AiDecisionVerdict,
   type RankedMatch,
@@ -34,6 +40,7 @@ import {
 } from '../utils/campaignTopics';
 import type { CopyBundle } from '../utils/i18n';
 import {
+  classifyCampaignKind,
   classifySourceCategory,
   resolveSourceWorkflowAction,
   sortSourcesByCategory,
@@ -71,7 +78,9 @@ export function SourcesView({
   onNotify,
 }: SourcesViewProps) {
   const [search, setSearch] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState<'all' | SourceCategory>('all');
+  const [categoryFilter, setCategoryFilter] = useState<
+    'all' | 'debate' | 'campaign_clipping' | 'campaign_ugc'
+  >('all');
   const [statusFilter, setStatusFilter] = useState<'all' | SourceStatus | 'blocked'>('all');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -82,6 +91,7 @@ export function SourcesView({
   const [permission, setPermission] = useState(true);
   const [status, setStatus] = useState<SourceStatus>('new');
   const [category, setCategory] = useState<SourceCategory>('debate');
+  const [campaignKind, setCampaignKind] = useState<CampaignKind>('clipping');
   const [formError, setFormError] = useState<string | null>(null);
   const [detectingLink, setDetectingLink] = useState(false);
   const [pendingAutoSource, setPendingAutoSource] = useState<AutoSourceLinkResult | null>(null);
@@ -111,19 +121,31 @@ export function SourcesView({
 
   const categoryCounts = useMemo(() => {
     let debates = 0;
-    let campaigns = 0;
+    let clipping = 0;
+    let ugc = 0;
     for (const s of sources) {
-      if (classifySourceCategory(s) === 'campaign') campaigns += 1;
-      else debates += 1;
+      if (classifySourceCategory(s) === 'campaign') {
+        if (classifyCampaignKind(s) === 'ugc') ugc += 1;
+        else clipping += 1;
+      } else {
+        debates += 1;
+      }
     }
-    return { debates, campaigns };
+    return { debates, clipping, ugc };
   }, [sources]);
 
   const filteredSources = useMemo(() => {
     const q = search.trim().toLowerCase();
     const matched = sources.filter((s) => {
       const cat = classifySourceCategory(s);
-      if (categoryFilter !== 'all' && cat !== categoryFilter) return false;
+      const kind = cat === 'campaign' ? classifyCampaignKind(s) : null;
+      if (categoryFilter === 'debate' && cat !== 'debate') return false;
+      if (categoryFilter === 'campaign_clipping' && !(cat === 'campaign' && kind === 'clipping')) {
+        return false;
+      }
+      if (categoryFilter === 'campaign_ugc' && !(cat === 'campaign' && kind === 'ugc')) {
+        return false;
+      }
       if (statusFilter === 'blocked' && s.permission) return false;
       if (statusFilter !== 'all' && statusFilter !== 'blocked' && s.status !== statusFilter) {
         return false;
@@ -135,7 +157,8 @@ export function SourcesView({
         s.url.toLowerCase().includes(q) ||
         s.license.toLowerCase().includes(q) ||
         s.id.toLowerCase().includes(q) ||
-        cat.includes(q)
+        cat.includes(q) ||
+        (kind ? kind.includes(q) : false)
       );
     });
     if (smartMatchScores) {
@@ -280,6 +303,7 @@ export function SourcesView({
     setPermission(true);
     setStatus('new');
     setCategory('debate');
+    setCampaignKind('clipping');
     setFormError(null);
     setPendingAutoSource(null);
     setProofInput('');
@@ -294,6 +318,7 @@ export function SourcesView({
     setPermission(item.permission);
     setStatus(item.status);
     setCategory(classifySourceCategory(item));
+    setCampaignKind(classifyCampaignKind(item));
     setFormError(null);
     setPendingAutoSource(null);
     setProofInput('');
@@ -309,6 +334,17 @@ export function SourcesView({
         ? auto.license
         : 'Skipped — Verify license before use';
     const finalStatus: SourceStatus = hasProof ? 'new' : 'review';
+    const detectedCampaignKind: CampaignKind | undefined =
+      auto.kind === 'campaign'
+        ? classifyCampaignKind({
+            id: 'cr-detect',
+            title: auto.title,
+            url: auto.url,
+            license: finalLicense,
+            category: 'campaign',
+            campaignRules: auto.campaignRules,
+          })
+        : undefined;
     const newSource: SourceItem = {
       id: `${auto.kind === 'campaign' ? 'cr' : 'ep'}${String(nextNum).padStart(3, '0')}-${Date.now().toString().slice(-3)}`,
       title: auto.title,
@@ -317,12 +353,14 @@ export function SourcesView({
       permission: hasProof,
       status: finalStatus,
       category: auto.kind === 'campaign' ? 'campaign' : 'debate',
+      ...(detectedCampaignKind ? { campaignKind: detectedCampaignKind } : {}),
       createdAt: new Date().toISOString(),
       campaignRules: {
         ...auto.campaignRules,
         title: auto.title,
         license: finalLicense,
         permission: hasProof,
+        ...(detectedCampaignKind ? { campaignKind: detectedCampaignKind } : {}),
       },
     };
     onChangeSources([newSource, ...sources]);
@@ -409,7 +447,24 @@ export function SourcesView({
     onChangeSources(
       sources.map((s) =>
         s.id === editingId
-          ? { ...s, title: cleanTitle, url: cleanUrl, license: cleanLicense, permission, status, category }
+          ? {
+              ...s,
+              title: cleanTitle,
+              url: cleanUrl,
+              license: cleanLicense,
+              permission,
+              status,
+              category,
+              campaignKind: category === 'campaign' ? campaignKind : undefined,
+              ...(s.campaignRules
+                ? {
+                    campaignRules: {
+                      ...s.campaignRules,
+                      campaignKind: category === 'campaign' ? campaignKind : undefined,
+                    },
+                  }
+                : {}),
+            }
           : s
       )
     );
@@ -673,6 +728,23 @@ export function SourcesView({
                     <option value="campaign">{isAr ? 'حملة (Campaign)' : 'Campaign'}</option>
                   </select>
                 </div>
+
+                {category === 'campaign' && (
+                  <div>
+                    <label htmlFor="source-campaign-kind" className="block text-xs font-medium text-neutral-600 dark:text-neutral-400 mb-1">
+                      {isAr ? 'نوع الحملة' : 'Campaign type'}
+                    </label>
+                    <select
+                      id="source-campaign-kind"
+                      value={campaignKind}
+                      onChange={(e) => setCampaignKind(e.target.value as CampaignKind)}
+                      className="w-full px-3 py-2 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#0D0E10] text-sm text-neutral-900 dark:text-neutral-100"
+                    >
+                      <option value="clipping">{isAr ? 'قصّ (Clipping)' : 'Clipping'}</option>
+                      <option value="ugc">{isAr ? 'محتوى مبدع (UGC)' : 'UGC'}</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2">
@@ -918,10 +990,16 @@ export function SourcesView({
                   : `Debates (${categoryCounts.debates})`,
               },
               {
-                id: 'campaign',
+                id: 'campaign_clipping',
                 label: isAr
-                  ? `حملات (${categoryCounts.campaigns})`
-                  : `Campaigns (${categoryCounts.campaigns})`,
+                  ? `قصّ (${categoryCounts.clipping})`
+                  : `Clipping (${categoryCounts.clipping})`,
+              },
+              {
+                id: 'campaign_ugc',
+                label: isAr
+                  ? `UGC (${categoryCounts.ugc})`
+                  : `UGC (${categoryCounts.ugc})`,
               },
             ] as const).map((tab) => {
               const active = categoryFilter === tab.id;
@@ -1052,18 +1130,22 @@ export function SourcesView({
                         <div className="flex items-center gap-1.5 mb-0.5">
                           <span
                             className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 ${
-                              workflow.category === 'debate'
+                              workflow.studioWorkflow === 'debate'
                                 ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-900/60'
-                                : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200/80 dark:border-purple-900/60'
+                                : workflow.studioWorkflow === 'campaign_ugc'
+                                  ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-900/60'
+                                  : 'bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200/80 dark:border-purple-900/60'
                             }`}
                           >
-                            {workflow.category === 'debate'
+                            {workflow.studioWorkflow === 'debate'
                               ? isAr
                                 ? 'نقاش'
                                 : 'Debate'
-                              : isAr
-                                ? 'حملة'
-                                : 'Campaign'}
+                              : workflow.studioWorkflow === 'campaign_ugc'
+                                ? 'UGC'
+                                : isAr
+                                  ? 'قصّ'
+                                  : 'Clipping'}
                           </span>
                           <div dir="auto" className="bidi-text font-semibold text-neutral-900 dark:text-neutral-100 truncate">
                             {item.title}

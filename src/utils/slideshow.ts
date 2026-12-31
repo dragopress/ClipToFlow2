@@ -351,14 +351,24 @@ export function summarizeSourceSubject(
       : `What matters most in the conversation about ${topicLabel}?`.slice(0, 80);
   } else if (linkedFocus.matchType === 'campaign_topic') {
     const topicLabel = isAr ? linkedFocus.linkedLabelAr : linkedFocus.linkedLabel;
-    summary = isAr
-      ? `حملة محتوى تركز على موضوع "${topicLabel}" ضمن "${source.title}". اعرض الرأيين باحترام وبأسلوب محايد.`
-      : `Content campaign focused on "${topicLabel}" (${source.title}). Highlight balanced viewpoints with a neutral, question-first hook.`;
+    summary =
+      category === 'campaign'
+        ? isAr
+          ? `حملة محتوى تركز على "${topicLabel}" ضمن "${source.title}". التزم بملخص الحملة والهاشتاجات المطلوبة.`
+          : `Content campaign focused on "${topicLabel}" (${source.title}). Follow the campaign rules and required hashtags.`
+        : isAr
+          ? `موضوع نقاش يركز على "${topicLabel}" ضمن "${source.title}". اعرض الرأيين باحترام وبأسلوب محايد.`
+          : `Debate topic focused on "${topicLabel}" (${source.title}). Highlight balanced viewpoints with a neutral, question-first hook.`;
     confidence = 'medium';
-    coreQuestion = isAr
-      ? `شنو هي أبرز وجهات النظر حول ${topicLabel}؟`.slice(0, 80)
-      : `What are the main viewpoints on ${topicLabel}?`.slice(0, 80);
-  } else if (linkedFocus.matchType === 'debate_theme') {
+    coreQuestion =
+      category === 'campaign'
+        ? isAr
+          ? `ما الزاوية الأبرز لمحتوى "${topicLabel}"؟`.slice(0, 80)
+          : `What is the strongest angle for ${topicLabel}?`.slice(0, 80)
+        : isAr
+          ? `شنو هي أبرز وجهات النظر حول ${topicLabel}؟`.slice(0, 80)
+          : `What are the main viewpoints on ${topicLabel}?`.slice(0, 80);
+  } else if (linkedFocus.matchType === 'debate_theme' && category === 'debate') {
     summary = coreInfo.summary;
     confidence = 'high';
     coreQuestion = coreInfo.question;
@@ -366,15 +376,20 @@ export function summarizeSourceSubject(
     summary =
       category === 'campaign'
         ? isAr
-          ? `حملة حول "${subjectCoreName}". أضف تفاصيل القواعد أو ملخصاً لتحسين الدقة.`
-          : `Campaign centered on "${subjectCoreName}". Paste campaign rules to refine payout checks and talking points.`
+          ? `حملة حول "${subjectCoreName}". أضف تفاصيل القواعد أو الملخص الإبداعي لتحسين الدقة.`
+          : `Campaign centered on "${subjectCoreName}". Paste campaign rules to refine payout checks and creative brief.`
         : isAr
           ? `نقاش حول "${subjectCoreName}". ركز على عرض كل وجهة نظر بهدوء ووضوح.`
           : `Debate centered on "${subjectCoreName}". Present each speaker's perspective calmly and neutrally.`;
     confidence = 'basic';
-    coreQuestion = isAr
-      ? `ما هي الفكرة الأساسية في "${subjectCoreName}"؟`.slice(0, 80)
-      : `What is the central question around ${subjectCoreName}?`.slice(0, 80);
+    coreQuestion =
+      category === 'campaign'
+        ? isAr
+          ? `ما الهدف الرئيسي لحملة "${subjectCoreName}"؟`.slice(0, 80)
+          : `What is the main goal of ${subjectCoreName}?`.slice(0, 80)
+        : isAr
+          ? `ما هي الفكرة الأساسية في "${subjectCoreName}"؟`.slice(0, 80)
+          : `What is the central question around ${subjectCoreName}?`.slice(0, 80);
   }
 
   const keyPoints: string[] = [];
@@ -420,7 +435,9 @@ export function summarizeSourceSubject(
         ? requiredHashtags
         : linkedFocus.linkedTag
           ? [linkedFocus.linkedTag]
-          : ['#debate'],
+          : category === 'campaign'
+            ? []
+            : ['#debate'],
     linkedTopicLabel: isAr ? linkedFocus.linkedLabelAr : linkedFocus.linkedLabel,
     linkedTopicTag: linkedFocus.linkedTag || TOPIC_META[linkedFocus.coreTopic].tag,
     confidence,
@@ -575,9 +592,9 @@ export function buildOfflineSlideshowDeck(params: {
     new Set([
       subject.linkedTopicTag,
       ...subject.requiredHashtags,
-      '#debate',
+      ...(subject.category === 'campaign' ? [] : ['#debate']),
       '#slideshow',
-    ])
+    ].filter(Boolean))
   ).slice(0, 6);
 
   const caption = isAr

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type {
   CampaignInspection,
+  CampaignKind,
   CampaignReferenceMaterial,
   SourceItem,
 } from '../types/clipflow';
@@ -34,6 +35,7 @@ import {
   partitionReferenceMaterials,
   sanitizeReferenceMaterials,
 } from '../utils/referenceMaterials';
+import { classifyCampaignKind } from '../utils/sourceCategories';
 import { AiDecisionBadge } from './AiDecisionBadge';
 import { ReferenceMaterialsList } from './ReferenceMaterialsList';
 import { SearchGroundingPanel } from './SearchGroundingPanel';
@@ -68,6 +70,9 @@ export function CampaignImportModal({
   const [editablePermission, setEditablePermission] = useState(
     initialSource?.permission ?? false
   );
+  const [editableCampaignKind, setEditableCampaignKind] = useState<CampaignKind>(() =>
+    initialSource ? classifyCampaignKind(initialSource) : 'clipping'
+  );
   const [docQuestion, setDocQuestion] = useState('');
   const [docLoading, setDocLoading] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
@@ -77,14 +82,35 @@ export function CampaignImportModal({
   const [decisionVerdict, setDecisionVerdict] = useState<AiDecisionVerdict | null>(null);
   const [showSearchCheck, setShowSearchCheck] = useState(false);
   const [crConnected, setCrConnected] = useState(false);
+  const [crConnecting, setCrConnecting] = useState(false);
+  const crPopupRef = useRef<Window | null>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
+
+  const refreshCrStatus = () => {
+    fetch('/api/cr/status')
+      .then(async (r) => {
+        const ct = r.headers.get('content-type') ?? '';
+        if (!r.ok || !ct.toLowerCase().includes('application/json')) return null;
+        return (await r.json().catch(() => null)) as { signedIn?: boolean } | null;
+      })
+      .then((j) => {
+        if (j) setCrConnected(Boolean(j.signedIn));
+      })
+      .catch(() => {
+        /* server without the Content Rewards routes — Gemini flow still works */
+      });
+  };
 
   useEffect(() => {
     let cancelled = false;
     fetch('/api/cr/status')
-      .then((r) => (r.ok ? r.json() : { signedIn: false }))
-      .then((j: { signedIn?: boolean }) => {
-        if (!cancelled) setCrConnected(Boolean(j.signedIn));
+      .then(async (r) => {
+        const ct = r.headers.get('content-type') ?? '';
+        if (!r.ok || !ct.toLowerCase().includes('application/json')) return null;
+        return (await r.json().catch(() => null)) as { signedIn?: boolean } | null;
+      })
+      .then((j) => {
+        if (!cancelled && j) setCrConnected(Boolean(j.signedIn));
       })
       .catch(() => {
         /* server without the Content Rewards routes — Gemini flow still works */
@@ -93,6 +119,67 @@ export function CampaignImportModal({
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    function handleMessage(event: MessageEvent) {
+      if (event.origin !== window.location.origin) return;
+      if (crPopupRef.current && event.source !== crPopupRef.current) return;
+      const payload = event.data as {
+        type?: string;
+        provider?: string;
+        error?: string;
+      } | null;
+      if (!payload || payload.provider !== 'content_rewards') return;
+      if (payload.type === 'OAUTH_AUTH_SUCCESS') {
+        setCrConnecting(false);
+        crPopupRef.current = null;
+        refreshCrStatus();
+        onNotify('Content Rewards connected.', 'success');
+      } else if (payload.type === 'OAUTH_AUTH_ERROR') {
+        setCrConnecting(false);
+        crPopupRef.current = null;
+        onNotify(payload.error || 'Could not connect Content Rewards.', 'error');
+      }
+    }
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [onNotify]);
+
+  async function handleConnectCr() {
+    if (crConnecting) return;
+    setCrConnecting(true);
+    try {
+      const res = await fetch('/api/cr/auth-url', { credentials: 'include' });
+      const ct = res.headers.get('content-type') ?? '';
+      const data = ct.toLowerCase().includes('application/json')
+        ? ((await res.json().catch(() => null)) as { url?: string; error?: string } | null)
+        : null;
+      if (!res.ok || !data?.url) {
+        throw new Error(data?.error || 'Could not start Content Rewards sign-in.');
+      }
+      const popup = window.open(data.url, 'cr_oauth_popup', 'width=600,height=720');
+      if (!popup) {
+        setCrConnecting(false);
+        onNotify('Popup was blocked. Please allow popups and try again.', 'error');
+        return;
+      }
+      crPopupRef.current = popup;
+      const timer = window.setInterval(() => {
+        if (popup.closed) {
+          window.clearInterval(timer);
+          crPopupRef.current = null;
+          setCrConnecting(false);
+          refreshCrStatus();
+        }
+      }, 600);
+    } catch (err) {
+      setCrConnecting(false);
+      onNotify(
+        err instanceof Error ? err.message : 'Could not start Content Rewards sign-in.',
+        'error'
+      );
+    }
+  }
 
   async function handleAnalyzeDocument(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -385,10 +472,13 @@ export function CampaignImportModal({
         }));
       }
 
+      const detectedKind = classifyCampaignKind(previewSource);
+      inspection.campaignKind = detectedKind;
       setResult(inspection);
       setEditableTitle(inspection.title);
       setEditableLicense(inspection.license);
       setEditablePermission(inspection.permission);
+      setEditableCampaignKind(detectedKind);
       onNotify(
         inspection.permission
           ? 'Campaign imported & repost permission verified.'
@@ -415,6 +505,7 @@ export function CampaignImportModal({
       title: cleanTitle,
       license: cleanLicense,
       permission: editablePermission,
+      campaignKind: editableCampaignKind,
     };
 
     return initialSource
@@ -425,6 +516,7 @@ export function CampaignImportModal({
           license: cleanLicense,
           permission: editablePermission,
           category: initialSource.category ?? 'campaign',
+          campaignKind: editableCampaignKind,
           campaignRules: updatedRules,
         }
       : {
@@ -435,6 +527,7 @@ export function CampaignImportModal({
           permission: editablePermission,
           status: editablePermission ? 'new' : 'review',
           category: 'campaign',
+          campaignKind: editableCampaignKind,
           createdAt: new Date().toISOString(),
           campaignRules: updatedRules,
         };
@@ -527,14 +620,14 @@ export function CampaignImportModal({
                 ? '✓ Content Rewards connected — pasting a joined campaign URL imports the live brief (real rules, CPM, submission window).'
                 : 'Not connected to Content Rewards — campaign rules are AI-guessed from the page. Connect to import live briefs of campaigns you joined.'}
             </span>
-            <a
-              href="/auth/cr/login"
-              target="_blank"
-              rel="noopener"
-              className="shrink-0 rounded-md bg-neutral-900 px-2.5 py-1 font-medium text-white hover:opacity-80 dark:bg-white dark:text-neutral-900"
+            <button
+              type="button"
+              onClick={() => void handleConnectCr()}
+              disabled={crConnecting}
+              className="shrink-0 rounded-md bg-neutral-900 px-2.5 py-1 font-medium text-white hover:opacity-80 disabled:opacity-60 dark:bg-white dark:text-neutral-900 cursor-pointer"
             >
-              {crConnected ? 'Reconnect' : 'Connect'}
-            </a>
+              {crConnecting ? 'Connecting...' : crConnected ? 'Reconnect' : 'Connect'}
+            </button>
           </div>
           <form onSubmit={handleInspect} className="space-y-3">
             <div>
@@ -742,7 +835,7 @@ export function CampaignImportModal({
                 {result.rulesSummary}
               </p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-[11px] font-medium text-neutral-500 mb-1">
                     Source title
@@ -754,6 +847,20 @@ export function CampaignImportModal({
                     onChange={(e) => setEditableTitle(e.target.value)}
                     className="bidi-text w-full px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-xs text-neutral-900 dark:text-neutral-100"
                   />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-neutral-500 mb-1">
+                    Campaign type
+                  </label>
+                  <select
+                    aria-label="Campaign type"
+                    value={editableCampaignKind}
+                    onChange={(e) => setEditableCampaignKind(e.target.value as CampaignKind)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-[#15171A] text-xs text-neutral-900 dark:text-neutral-100"
+                  >
+                    <option value="clipping">Clipping</option>
+                    <option value="ugc">UGC (Creator Video)</option>
+                  </select>
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-neutral-500 mb-1">

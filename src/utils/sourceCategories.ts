@@ -1,13 +1,22 @@
 import { TOPIC_META } from '../data/defaults';
-import type { CustomTopic, SourceItem, ThemePreference, TopicId } from '../types/clipflow';
+import type {
+  CampaignKind,
+  CustomTopic,
+  SourceItem,
+  ThemePreference,
+  TopicId,
+} from '../types/clipflow';
 import { detectCoreTopicFromText } from './offlineFallback';
 import { partitionReferenceMaterials } from './referenceMaterials';
 import { isDirectVideoUrl } from './videoLinks';
 
 export type SourceCategory = 'debate' | 'campaign';
+export type StudioWorkflow = 'debate' | 'campaign_clipping' | 'campaign_ugc';
 
 export interface SourceWorkflowDecision {
   category: SourceCategory;
+  campaignKind?: CampaignKind;
+  studioWorkflow: StudioWorkflow;
   hasVideo: boolean;
   hasDirectVideoUrl: boolean;
   hasReferenceMedia: boolean;
@@ -22,9 +31,14 @@ const CAMPAIGN_TEXT_PATTERN =
   /\b(campaign|bounty|cpm|pay\s*per\s*view|content\s*rewards|whop)\b|حملة|مكافأة/i;
 const DEBATE_TEXT_PATTERN =
   /\b(debate|podcast|episode|ep\.?\s*\d*|roundtable|interview|discussion|panel|talk)\b|نقاش|حوار|بودكاست|حلقة|مناظرة/i;
+const UGC_CAMPAIGN_PATTERN =
+  /\b(ugc|user[- ]generated|record yourself|film yourself|talking head|unboxing|selfie|on[- ]?camera|creator video|original video|product review|face ?cam|pov|testimonial|skit|voiceover review)\b|محتوى أصلي|محتوى المستخدمين|تصوير نفسك|مراجعة منتج|تحدث للكاميرا|أنبوكسينج|شهادة عميل/i;
 
 export function classifySourceCategory(
-  source: Pick<SourceItem, 'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category'>
+  source: Pick<
+    SourceItem,
+    'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category' | 'campaignKind'
+  >
 ): SourceCategory {
   if (source.category === 'debate' || source.category === 'campaign') {
     return source.category;
@@ -50,6 +64,8 @@ export function classifySourceCategory(
 
   // Non-video entries carrying campaign metadata (CPM, submission window, hashtags) are campaigns.
   if (
+    source.campaignKind === 'clipping' ||
+    source.campaignKind === 'ugc' ||
     CAMPAIGN_TEXT_PATTERN.test(title) ||
     CAMPAIGN_TEXT_PATTERN.test(source.license ?? '') ||
     Boolean(source.campaignRules?.cpmUsd) ||
@@ -62,76 +78,283 @@ export function classifySourceCategory(
   return 'debate';
 }
 
+export function classifyCampaignKind(
+  source: Pick<
+    SourceItem,
+    'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category' | 'campaignKind'
+  >
+): CampaignKind {
+  if (source.campaignKind === 'ugc' || source.campaignKind === 'clipping') {
+    return source.campaignKind;
+  }
+  if (
+    source.campaignRules?.campaignKind === 'ugc' ||
+    source.campaignRules?.campaignKind === 'clipping'
+  ) {
+    return source.campaignRules.campaignKind;
+  }
+  const haystack = [
+    source.title,
+    source.url,
+    source.license,
+    source.campaignRules?.title,
+    source.campaignRules?.rulesSummary,
+    ...(source.campaignRules?.checks ?? []).map((c) => `${c.label} ${c.detail}`),
+    ...(source.campaignRules?.bannedContentRules ?? []),
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (UGC_CAMPAIGN_PATTERN.test(haystack)) {
+    return 'ugc';
+  }
+  return 'clipping';
+}
+
+export function resolveStudioWorkflow(
+  source:
+    | Pick<
+        SourceItem,
+        'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category' | 'campaignKind'
+      >
+    | null
+    | undefined,
+  overrideCampaignKind?: CampaignKind | null
+): StudioWorkflow {
+  if (!source) return 'debate';
+  const category = classifySourceCategory(source);
+  if (category === 'debate') return 'debate';
+  const kind = overrideCampaignKind ?? classifyCampaignKind(source);
+  return kind === 'ugc' ? 'campaign_ugc' : 'campaign_clipping';
+}
+
+export function resolveClipWorkflow(
+  clip: {
+    sourceId: string;
+    sourceTitle?: string;
+    campaignName?: string;
+    hook?: string;
+    caption?: string;
+    cpmUsd?: number;
+  },
+  sources: Array<
+    Pick<
+      SourceItem,
+      'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category' | 'campaignKind'
+    >
+  > = []
+): StudioWorkflow {
+  const linked = sources.find((s) => s.id === clip.sourceId);
+  if (linked) {
+    return resolveStudioWorkflow(linked);
+  }
+  const srcId = (clip.sourceId ?? '').toLowerCase();
+  const hasCampaignSignals =
+    Boolean(clip.campaignName?.trim()) ||
+    Boolean(clip.cpmUsd) ||
+    srcId.startsWith('cr') ||
+    srcId.startsWith('campaign');
+  if (!hasCampaignSignals) return 'debate';
+  const text = `${clip.campaignName ?? ''} ${clip.sourceTitle ?? ''} ${clip.hook ?? ''} ${clip.caption ?? ''}`;
+  return UGC_CAMPAIGN_PATTERN.test(text) ? 'campaign_ugc' : 'campaign_clipping';
+}
+
+export function findBlockingComplianceBadges<
+  T extends { id: string; label: string; tone: 'emerald' | 'amber' | 'red' },
+>(badges: T[] | undefined | null): T[] {
+  if (!Array.isArray(badges)) return [];
+  return badges.filter((b) => b.tone === 'red' || b.id === 'needs_review');
+}
+
 export function resolveSourceWorkflowAction(
-  source: Pick<SourceItem, 'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category'>,
+  source: Pick<
+    SourceItem,
+    'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category' | 'campaignKind'
+  >,
   linkedClipCount = 0
 ): SourceWorkflowDecision {
   const category = classifySourceCategory(source);
+  const campaignKind = category === 'campaign' ? classifyCampaignKind(source) : undefined;
+  const studioWorkflow: StudioWorkflow =
+    category === 'debate'
+      ? 'debate'
+      : campaignKind === 'ugc'
+        ? 'campaign_ugc'
+        : 'campaign_clipping';
   const hasDirectVideo = isDirectVideoUrl(source.url ?? '');
   const hasVideo = hasDirectVideo || linkedClipCount > 0;
   const refParts = partitionReferenceMaterials(source.campaignRules?.referenceMaterials);
   const hasReferenceMedia = refParts.directVideos.length > 0 || refParts.directImages.length > 0;
 
+  if (category === 'campaign' && campaignKind === 'ugc') {
+    return {
+      category,
+      campaignKind: 'ugc',
+      studioWorkflow,
+      hasVideo,
+      hasDirectVideoUrl: hasDirectVideo,
+      hasReferenceMedia,
+      recommendedAction: hasVideo ? 'find_moments' : 'generate_video',
+      reason: hasVideo
+        ? 'UGC campaign with uploaded video — trim, caption, and check brief rules.'
+        : 'UGC campaign — follow the creative brief & talking points to produce an original creator video.',
+      reasonAr: hasVideo
+        ? 'حملة UGC مع فيديو مرفوع — قصّر الفيديو وأضف الترجمة وتحقق من قواعد الحملة.'
+        : 'حملة UGC — اتبع الملخص الإبداعي ونقاط الحديث لإنتاج فيديو أصلي للمبدع.',
+    };
+  }
+
   if (category === 'campaign' && !hasVideo) {
     if (hasReferenceMedia) {
       return {
         category,
+        campaignKind: 'clipping',
+        studioWorkflow,
         hasVideo: false,
         hasDirectVideoUrl: false,
         hasReferenceMedia: true,
         recommendedAction: 'generate_video',
-        reason: 'Campaign has fetched videos/photos — build video or slideshow from media instead of AI.',
-        reasonAr: 'تتوفر فيديوهات أو صور للحملة — ابنِ الفيديو أو السلايدشو منها بدلاً من AI.',
+        reason: 'Clipping campaign has fetched videos/photos — build clip from media instead of AI.',
+        reasonAr: 'حملة قصّ تحتوي على وسائط مرجعية — ابنِ المقطع من الوسائط بدلاً من AI.',
       };
     }
     return {
       category,
+      campaignKind: 'clipping',
+      studioWorkflow,
       hasVideo: false,
       hasDirectVideoUrl: false,
       hasReferenceMedia: false,
       recommendedAction: 'generate_video',
-      reason: 'Campaign without video — generate a 9:16 video with AI.',
-      reasonAr: 'حملة بدون فيديو — ولّد فيديو 9:16 بالذكاء الاصطناعي.',
+      reason: 'Clipping campaign without video yet — prepare clip brief & required hashtags.',
+      reasonAr: 'حملة قصّ بدون فيديو بعد — جهّز ملخص القصّ والهاشتاجات المطلوبة.',
     };
   }
 
   if (category === 'debate' && hasVideo) {
     return {
       category,
+      studioWorkflow: 'debate',
       hasVideo: true,
       hasDirectVideoUrl: hasDirectVideo,
       hasReferenceMedia,
       recommendedAction: 'find_moments',
-      reason: 'Debate with video — use available video to find moments.',
-      reasonAr: 'نقاش مع فيديو متاح — استخرج أفضل اللحظات منه.',
+      reason: 'Debate with video — use available video to find balanced moments.',
+      reasonAr: 'نقاش مع فيديو متاح — استخرج أفضل اللحظات المتوازنة منه.',
     };
   }
 
   if (category === 'campaign' && hasVideo) {
     return {
       category,
+      campaignKind: 'clipping',
+      studioWorkflow,
       hasVideo: true,
       hasDirectVideoUrl: hasDirectVideo,
       hasReferenceMedia,
       recommendedAction: 'find_moments',
-      reason: 'Campaign with video — find moments from available video.',
-      reasonAr: 'حملة مع فيديو متاح — استخرج أفضل اللحظات منه.',
+      reason: 'Clipping campaign with video — extract high-retention moments matching campaign rules.',
+      reasonAr: 'حملة قصّ مع فيديو متاح — استخرج اللحظات الأكثر تفاعلاً وفق قواعد الحملة.',
     };
   }
 
   return {
     category,
+    studioWorkflow: 'debate',
     hasVideo: false,
     hasDirectVideoUrl: false,
     hasReferenceMedia,
     recommendedAction: 'find_moments',
     reason: hasReferenceMedia
-      ? 'Debate has fetched media — open Video/Slideshow studio to build from media instead of AI.'
-      : 'Debate — add a video link or transcript to find moments (or generate with AI).',
+      ? 'Debate has reference media — open Studio to build a 4-scene balanced debate reel.'
+      : 'Debate — add a video link or excerpt to draft 4 balanced debate scenes.',
     reasonAr: hasReferenceMedia
-      ? 'تتوفر وسائط لهذا النقاش — ابنِ الفيديو أو السلايدشو منها بدلاً من AI.'
-      : 'نقاش — أضف رابط فيديو أو نصاً لاستخراج اللحظات (أو ولّد فيديو AI).',
+      ? 'تتوفر وسائط لهذا النقاش — افتح الاستوديو لبناء 4 مشاهد نقاش متوازنة.'
+      : 'نقاش — أضف رابط فيديو أو مقتطفاً لصياغة 4 مشاهد نقاش متوازنة.',
   };
+}
+
+export function buildSeparatedWorkflowBrief(params: {
+  workflow: StudioWorkflow;
+  source?: Pick<
+    SourceItem,
+    'id' | 'title' | 'url' | 'license' | 'campaignRules' | 'category' | 'campaignKind'
+  > | null;
+  customTopic?: Pick<CustomTopic, 'label' | 'labelAr' | 'tag'> | null;
+  language: 'both' | 'en' | 'ar';
+  debateFallbackBrief?: string;
+}): string {
+  const { workflow, source, customTopic, language, debateFallbackBrief } = params;
+  const isAr = language === 'ar';
+  const title = source?.title?.trim() ?? '';
+
+  if (workflow === 'debate') {
+    if (customTopic) {
+      return isAr
+        ? `نقاش متوازن حول موضوع ${customTopic.labelAr}${title ? ` من "${title}"` : ''}. اعرض وجهة نظر أولى مبنية على الأدلة، ثم وجهة نظر ثانية تناقش الأثر والقيم، واختم بسؤال مفتوح للجمهور.`
+        : `Balanced debate segment on ${customTopic.label}${title ? ` from "${title}"` : ''}. Present one evidence-based perspective, followed by a respectful counterpoint on tradeoffs and values, ending with an open question for viewers.`;
+    }
+    if (debateFallbackBrief?.trim()) {
+      return debateFallbackBrief.trim();
+    }
+    return isAr
+      ? `مقتطف نقاش متوازن${title ? ` من "${title}"` : ''}. اعرض السؤال الرئيسي، ثم وجهتي نظر باحترام وهدوء، واختم بسؤال مفتوح للجمهور.`
+      : `Balanced debate excerpt${title ? ` from "${title}"` : ''}. Present the core question, share two respectful perspectives clearly, and end with an open question for viewers.`;
+  }
+
+  const rules = source?.campaignRules;
+  const summary = rules?.rulesSummary?.trim() ?? '';
+  const hasRealSummary = summary.length > 0 && !/^imported offline from url/i.test(summary);
+  const hashtags = (rules?.requiredHashtags ?? []).filter(Boolean).slice(0, 5);
+  const banned = (rules?.bannedContentRules ?? []).filter(Boolean).slice(0, 3);
+  const refTitles = (rules?.referenceMaterials ?? [])
+    .slice(0, 3)
+    .map((r) => r.title.trim())
+    .filter(Boolean);
+  const topicLabel = customTopic ? (isAr ? customTopic.labelAr : customTopic.label) : '';
+
+  if (workflow === 'campaign_ugc') {
+    const parts: string[] = [];
+    if (isAr) {
+      parts.push(`ملخص إبداعي لحملة UGC${title ? `: "${title}"` : ''}`);
+      if (topicLabel) parts.push(`الزاوية/الموضوع: ${topicLabel}`);
+      if (hasRealSummary) parts.push(summary.slice(0, 260));
+      parts.push('الهيكل المقترح: خطّاف مباشر للكاميرا (أول 3 ثوانٍ) ← تجربة أو رأي شخصي واضح ← دعوة بسيطة للتفاعل.');
+      if (hashtags.length > 0) parts.push(`الهاشتاجات المطلوبة: ${hashtags.join(' ')}`);
+      if (banned.length > 0) parts.push(`تجنّب: ${banned.join(' | ')}`);
+    } else {
+      parts.push(`UGC creative brief${title ? `: "${title}"` : ''}`);
+      if (topicLabel) parts.push(`Angle / Topic: ${topicLabel}`);
+      if (hasRealSummary) parts.push(summary.slice(0, 260));
+      parts.push('Structure: Direct-to-camera hook (first 3s) -> personal insight or product walkthrough -> clear call to action.');
+      if (hashtags.length > 0) parts.push(`Required hashtags: ${hashtags.join(' ')}`);
+      if (banned.length > 0) parts.push(`Avoid: ${banned.join(' | ')}`);
+    }
+    return parts.join('\n');
+  }
+
+  // workflow === 'campaign_clipping'
+  const parts: string[] = [];
+  if (isAr) {
+    parts.push(`ملخص حملة قصّ (Clipping)${title ? `: "${title}"` : ''}`);
+    if (topicLabel) parts.push(`تركيز المقطع: ${topicLabel}`);
+    if (hasRealSummary) parts.push(summary.slice(0, 260));
+    if (rules?.cpmUsd) parts.push(`العائد: $${rules.cpmUsd.toFixed(2)} CPM`);
+    if (rules?.submissionWindowMin) parts.push(`مهلة التقديم: ${rules.submissionWindowMin} دقيقة`);
+    if (hashtags.length > 0) parts.push(`الهاشتاجات المطلوبة: ${hashtags.join(' ')}`);
+    if (banned.length > 0) parts.push(`المحتوى الممنوع: ${banned.join(' | ')}`);
+    if (refTitles.length > 0) parts.push(`مواد مرجعية: ${refTitles.join('، ')}`);
+  } else {
+    parts.push(`Clipping campaign brief${title ? `: "${title}"` : ''}`);
+    if (topicLabel) parts.push(`Clip focus: ${topicLabel}`);
+    if (hasRealSummary) parts.push(summary.slice(0, 260));
+    if (rules?.cpmUsd) parts.push(`Payout: $${rules.cpmUsd.toFixed(2)} CPM`);
+    if (rules?.submissionWindowMin) parts.push(`Submit within: ${rules.submissionWindowMin}m`);
+    if (hashtags.length > 0) parts.push(`Required hashtags: ${hashtags.join(' ')}`);
+    if (banned.length > 0) parts.push(`Do not include: ${banned.join(' | ')}`);
+    if (refTitles.length > 0) parts.push(`Reference footage: ${refTitles.join(', ')}`);
+  }
+  return parts.join('\n');
 }
 
 export function sortSourcesByCategory(

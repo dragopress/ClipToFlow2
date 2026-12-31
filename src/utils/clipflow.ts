@@ -1010,12 +1010,29 @@ export function migratePipelineNodes(nodes: PipelineNode[]): PipelineNode[] {
 }
 
 /**
- * Builds a clean, neutral debate brief from a campaign/source so VideoGeneratorModal
- * can immediately generate a 9:16 video for campaigns that do not yet have a clip.
+ * Builds a workflow-specific brief for a source (debate excerpt vs clipping campaign
+ * brief vs UGC creative brief) without mixing debate framing into campaigns.
  */
 export function buildCampaignVideoBrief(source: SourceItem, isAr = false): string {
+  const isCampaign =
+    source.category === 'campaign' ||
+    Boolean(source.campaignKind) ||
+    (source.category !== 'debate' &&
+      (/^(cr|campaign)/i.test(source.id ?? '') ||
+        Boolean(source.campaignRules?.cpmUsd) ||
+        Boolean(source.campaignRules?.rulesSummary?.trim()) ||
+        Boolean(source.campaignRules?.requiredHashtags?.length) ||
+        Boolean(source.campaignRules?.referenceMaterials?.length)));
+  if (!isCampaign) {
+    return isAr
+      ? `مقطع نقاش متوازن من "${source.title}". اعرض السؤال الرئيسي، ثم وجهتي نظر باحترام وهدوء، واختم بسؤال مفتوح للجمهور.`
+      : `Balanced debate Reel from "${source.title}". Present the core question, share two respectful perspectives clearly, and end with an open question for viewers.`;
+  }
+
   const summary = source.campaignRules?.rulesSummary?.trim();
-  const tags = source.campaignRules?.requiredHashtags?.slice(0, 3).join(' ') ?? '';
+  const hasRealSummary = Boolean(summary && !/^imported offline from url/i.test(summary));
+  const tags = source.campaignRules?.requiredHashtags?.slice(0, 4).join(' ') ?? '';
+  const banned = source.campaignRules?.bannedContentRules?.slice(0, 2).join(' | ') ?? '';
   const refTitles = (source.campaignRules?.referenceMaterials ?? [])
     .slice(0, 3)
     .map((r) => r.title.trim())
@@ -1026,16 +1043,29 @@ export function buildCampaignVideoBrief(source: SourceItem, isAr = false): strin
         ? ` | مراجع: ${refTitles.join('، ')}`
         : ` | Refs: ${refTitles.join(', ')}`
       : '';
+  const isUgc =
+    source.campaignKind === 'ugc' ||
+    source.campaignRules?.campaignKind === 'ugc' ||
+    /\b(ugc|user[- ]generated|talking head|unboxing|selfie|record yourself|film yourself|product review)\b/i.test(
+      `${source.title} ${summary ?? ''}`
+    );
 
-  if (summary) {
-    const clipped = summary.slice(0, 260);
+  if (isUgc) {
+    const body = hasRealSummary ? `: ${summary!.slice(0, 240)}` : '';
     return isAr
-      ? `حملة "${source.title}": ${clipped}${tags ? ` (${tags})` : ''}${refsNote}`
-      : `${source.title}: ${clipped}${tags ? ` (${tags})` : ''}${refsNote}`;
+      ? `ملخص إبداعي UGC لحملة "${source.title}"${body}. خطّاف مباشر للكاميرا ثم تجربة شخصية ثم دعوة للتفاعل.${tags ? ` (${tags})` : ''}${banned ? ` | تجنّب: ${banned}` : ''}`
+      : `UGC creative brief for "${source.title}"${body}. Direct-to-camera hook, authentic insight, and clear CTA.${tags ? ` (${tags})` : ''}${banned ? ` | Avoid: ${banned}` : ''}`;
+  }
+
+  if (hasRealSummary) {
+    const clipped = summary!.slice(0, 260);
+    return isAr
+      ? `ملخص حملة قصّ "${source.title}": ${clipped}${tags ? ` (${tags})` : ''}${banned ? ` | ممنوع: ${banned}` : ''}${refsNote}`
+      : `Clipping campaign brief — ${source.title}: ${clipped}${tags ? ` (${tags})` : ''}${banned ? ` | Avoid: ${banned}` : ''}${refsNote}`;
   }
   return isAr
-    ? `مقطع نقاش متوازن من "${source.title}". اعرض السؤال الرئيسي، ثم وجهتي نظر باحترام وهدوء، واختم بسؤال مفتوح للجمهور.${refsNote}`
-    : `Balanced debate Reel from "${source.title}". Present the core question, share two respectful perspectives clearly, and end with an open question for viewers.${refsNote}`;
+    ? `ملخص حملة قصّ "${source.title}". التزم بقواعد الحملة واختر أقوى لحظة مع الهاشتاجات المطلوبة.${tags ? ` (${tags})` : ''}${refsNote}`
+    : `Clipping campaign brief for "${source.title}". Pull the strongest high-retention moment while following campaign rules.${tags ? ` (${tags})` : ''}${refsNote}`;
 }
 
 
